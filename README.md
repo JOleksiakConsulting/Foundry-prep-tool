@@ -3,13 +3,11 @@
 There are many bad use-cases for AI in RPGs. This, I hope, is an example of a good usage. After you've done all the hard preparation, let AI do the legwork and upload it to your Foundry.
 
 The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks.
-
-The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
+The tool's messages, error texts, and CLI help are in Polish for now. The documentation, `AGENTS.md`, and the prompts that `generate` sends to the model are in English.
 
 The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Other systems are not supported.
 
-The tool's messages, error texts, and CLI help are in Polish for now. The documentation, `AGENTS.md`, and the prompts that `generate` sends to the model are in English.
-
+The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
 It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
 
 <details>
