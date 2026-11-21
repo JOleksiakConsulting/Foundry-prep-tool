@@ -52,6 +52,7 @@ uv run playwright install chromium
 Use Git Bash for every later command in this file, including `cp .env.example .env`. The PowerShell `icacls` command in the next section is the one exception.
 
 </details>
+
 ## First-time setup
 
 1. In Foundry, log in as the GM.
