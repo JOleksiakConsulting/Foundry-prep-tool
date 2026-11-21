@@ -556,9 +556,9 @@ def extract_json_object(text: str) -> dict:
 
 def rules_from_agents(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
-    marker = "## Zasady"
+    marker = "## Rules"
     if marker not in text:
-        raise ValueError("AGENTS.md nie ma sekcji Zasady")
+        raise ValueError("AGENTS.md nie ma sekcji Rules")
     return text.split(marker, 1)[1].strip()
 
 
@@ -573,22 +573,22 @@ def initial_messages(
     brief: str,
 ) -> list[dict]:
     system = (
-        "Tworzysz jeden plik prepu Foundry jako JSON. "
-        "Zwróć wyłącznie obiekt JSON z kluczami documentName, opcjonalnie folder i data. "
-        "Nie dodawaj markdown.\n\n## Zasady\n"
+        "You write one Foundry prep file as JSON. "
+        "Return only a JSON object with the keys documentName, optionally folder, and data. "
+        "Do not add markdown.\n\n## Rules\n"
         + rules
     )
     user = "\n".join(
         [
             f"documentName: {document_name}",
-            f"typ: {type_name}",
-            f"nazwa: {name}",
-            f"opis: {brief}",
+            f"type: {type_name}",
+            f"name: {name}",
+            f"brief: {brief}",
             "",
-            "Schemat typu (toObject, używaj tylko tych kluczy):",
+            "Type schema (toObject, use only these keys):",
             json.dumps(schema, ensure_ascii=False, indent=2),
             "",
-            "Przykład pliku:",
+            "Example file:",
             json.dumps(example, ensure_ascii=False, indent=2),
         ]
     )

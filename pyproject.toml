@@ -14,9 +14,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 py-modules = ["prep", "logic"]
 
-# Skrypt `prep` instaluje się tylko, gdy projekt jest paczką.
-# `tool.uv.package = false` pomija entry point i `uv run prep` przestaje działać.
+# The `prep` script is installed only when the project is a package.
+# `tool.uv.package = false` skips the entry point and `uv run prep` stops working.
 
 [tool.uv]
-# Odrzuć paczki wrzucone na indeks później niż 2 tygodnie przed rozwiązaniem.
+# Reject packages published to the index less than 2 weeks before resolution.
 exclude-newer = "2 weeks"

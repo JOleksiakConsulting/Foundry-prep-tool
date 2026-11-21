@@ -603,7 +603,7 @@ async def run_generate(
         except (ValueError, json.JSONDecodeError) as exc:
             last_errors = [f"Nie da się odczytać JSON: {exc}"]
             messages.append({"role": "assistant", "content": last_raw})
-            messages.append({"role": "user", "content": "Błędy:\n" + "\n".join(last_errors)})
+            messages.append({"role": "user", "content": "Errors:\n" + "\n".join(last_errors)})
             continue
         errors = []
         if document.get("documentName") != document_name:
@@ -634,7 +634,7 @@ async def run_generate(
         messages.append(
             {
                 "role": "user",
-                "content": "check nie przeszedł:\n" + "\n".join(f"- {item}" for item in errors) + "\nPopraw cały JSON.",
+                "content": "check failed:\n" + "\n".join(f"- {item}" for item in errors) + "\nFix the whole JSON.",
             }
         )
     artifacts_dir.mkdir(parents=True, exist_ok=True)

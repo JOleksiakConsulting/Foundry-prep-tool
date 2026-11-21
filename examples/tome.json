@@ -1,12 +1,12 @@
 {
   "documentName": "Item",
-  "folder": "Przykłady",
+  "folder": "Examples",
   "data": {
     "_id": "TomeExample00001",
-    "name": "Przykładowy tom",
+    "name": "Example tome",
     "type": "tome",
     "system": {
-      "handlerNotes": "<p>Przykładowe uwagi do tomu.</p>"
+      "handlerNotes": "<p>Example handler notes for the tome.</p>"
     }
   }
 }

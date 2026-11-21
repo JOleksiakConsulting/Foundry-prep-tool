@@ -1,9 +1,9 @@
 {
   "documentName": "Actor",
-  "folder": "Przykłady",
+  "folder": "Examples",
   "data": {
     "_id": "NpcExample000001",
-    "name": "Przykładowa postać",
+    "name": "Example character",
     "type": "npc",
     "system": {
       "statistics": {
@@ -18,13 +18,13 @@
         "alertness": { "proficiency": 40 },
         "firearms": { "proficiency": 30 }
       },
-      "shortDescription": "Przykładowy opis, bez treści kampanii",
-      "notes": "<p>Przykładowa notatka.</p>"
+      "shortDescription": "Example description, no campaign content",
+      "notes": "<p>Example note.</p>"
     },
     "items": [
       {
         "_id": "NpcWeapon0000001",
-        "name": "Przykładowa broń",
+        "name": "Example weapon",
         "type": "weapon",
         "system": {
           "skill": "firearms",

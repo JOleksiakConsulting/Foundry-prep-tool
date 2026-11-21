@@ -164,7 +164,7 @@ class LocalCheckTests(unittest.TestCase):
     def test_scene_example_passes_local_check(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "przykladowa-scena.png").write_bytes(png_bytes(2048, 1536))
+            (Path(tmp) / "example-scene.png").write_bytes(png_bytes(2048, 1536))
             result = logic.local_check(root / "examples" / "scene.json", assets_dir=Path(tmp))
         self.assertTrue(result["ok"], result["errors"])
         self.assertEqual(result["missingIds"], [])

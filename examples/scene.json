@@ -1,9 +1,9 @@
 {
   "documentName": "Scene",
-  "folder": "Przykłady",
+  "folder": "Examples",
   "data": {
     "_id": "SceneExample0001",
-    "name": "Przykładowa scena",
+    "name": "Example scene",
     "navigation": true,
     "padding": 0,
     "grid": {
@@ -19,9 +19,9 @@
     "levels": [
       {
         "_id": "defaultLevel0000",
-        "name": "Tło",
+        "name": "Background",
         "background": {
-          "src": "prep/przykladowa-scena.png"
+          "src": "prep/example-scene.png"
         }
       }
     ]

@@ -1,16 +1,16 @@
 {
   "documentName": "JournalEntry",
-  "folder": "Przykłady",
+  "folder": "Examples",
   "data": {
     "_id": "HandoutExample01",
-    "name": "Przykładowy handout",
+    "name": "Example handout",
     "pages": [
       {
         "_id": "HandoutPage00001",
-        "name": "Treść",
+        "name": "Text",
         "type": "text",
         "text": {
-          "content": "<p>Przykładowa treść handoutu.</p>",
+          "content": "<p>Example handout text.</p>",
           "format": 1
         }
       }

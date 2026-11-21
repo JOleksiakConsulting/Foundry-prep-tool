@@ -7,8 +7,8 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Własne pliki sesji. Zostają lokalnie i nie wchodzą do repozytorium narzędzia.
-# Puste .gitkeep trzymają content/ oraz actors, items, journal i scenes. Reszta plików zostaje ignorowana.
+# Your own prep files. They stay local and do not go into the tool's repository.
+# Empty .gitkeep files keep content/ and actors, items, journal, and scenes. Everything else is ignored.
 /content/*
 !/content/.gitkeep
 !/content/actors/

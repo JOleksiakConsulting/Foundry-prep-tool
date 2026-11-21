@@ -1,40 +1,40 @@
-# Prep świata Foundry
+# Foundry world prep
 
-Pracujesz w katalogu tego narzędzia. Dostajesz listę rzeczy do przygotowania (NPC, przedmioty, handouty). Robisz je po jednej, w kolejności z listy.
+You work in this tool's directory. You get a list of things to prepare (NPCs, items, handouts). Make them one at a time, in the order of the list.
 
-## Na start każdej sesji pracy
+## At the start of every work session
 
-1. `uv run prep doctor`. Jeśli nie `ok`, zatrzymaj się i zgłoś komunikat. Nie próbuj uruchamiać Foundry ani świata.
-2. Przeczytaj `content/PROGRESS.md`, żeby nie robić drugi raz tego, co już jest. Jeśli pliku nie ma, załóż go przy pierwszej pozycji.
+1. `uv run prep doctor`. If it is not `ok`, stop and report the message. Do not try to start Foundry or the world.
+2. Read `content/PROGRESS.md`, so you do not make again what is already done. If the file does not exist, create it with the first entry.
 
-## Dla każdej pozycji z listy
+## For each entry on the list
 
-1. `uv run prep list <Actor|Item|JournalEntry|Scene>` i sprawdź, czy taka rzecz już nie istnieje pod podobną nazwą. Jeśli istnieje, a nie ma jej pliku w `content/`, zapytaj, zamiast tworzyć drugą.
-2. Jeśli nie znasz pól typu: `uv run prep schema Actor npc` (albo `Item weapon`, `JournalEntryPage text`, `Scene base`). Używaj tylko kluczy, które tam są. Nazwy umiejętności to klucze z `system.skills`, np. `alertness`, `firearms`, `heavy_machiner`.
-3. Napisz plik: aktorzy w `content/actors/`, przedmioty świata w `content/items/`, handouty w `content/journal/`, sceny w `content/scenes/`. Nazwa pliku: krótka, małe litery, myślniki, np. `marek-wilk.json`. Format jak w `examples/`.
-4. `uv run prep check <plik>`. Popraw błędy, aż będzie `ok`. `check` nie zmienia pliku. Brakujące `_id` (`missingIds`) są w porządku, dopisze je `apply`.
-5. `uv run prep apply <plik>`. Patrz na `status`:
-   - `ok`: dalej.
-   - `partial`: puść `apply` tego samego pliku jeszcze raz. Jeśli znowu `partial`, zatrzymaj się i zgłoś.
-   - `incomplete`: przeczytaj `reason` i `mismatches`. Literówkę w nazwie pola popraw w pliku i puść `apply` jeszcze raz. `missingSystemItem` albo `duplicateSystemItem`: zatrzymaj się i zgłoś, nie poprawiaj ręcznie.
-   - `error`: popraw plik według komunikatu.
-6. `uv run prep get <plik>` i sprawdź, że w świecie jest to, co miało być.
-7. Dopisz linię do `content/PROGRESS.md`: data, plik, nazwa, UUID, status.
+1. `uv run prep list <Actor|Item|JournalEntry|Scene>` and check that the thing does not already exist under a similar name. If it exists and has no file in `content/`, ask instead of making a second one.
+2. If you do not know the fields of a type: `uv run prep schema Actor npc` (or `Item weapon`, `JournalEntryPage text`, `Scene base`). Use only the keys listed there. Skill names are the keys of `system.skills`, e.g. `alertness`, `firearms`, `heavy_machiner`.
+3. Write the file: actors in `content/actors/`, world items in `content/items/`, handouts in `content/journal/`, scenes in `content/scenes/`. File name: short, lowercase, hyphens, e.g. `night-guard.json`. Format as in `examples/`.
+4. `uv run prep check <file>`. Fix the errors until it is `ok`. `check` does not change the file. Missing `_id` values (`missingIds`) are fine, `apply` adds them.
+5. `uv run prep apply <file>`. Look at `status`:
+   - `ok`: continue.
+   - `partial`: run `apply` on the same file again. If it is `partial` again, stop and report.
+   - `incomplete`: read `reason` and `mismatches`. Fix a typo in a field name in the file and run `apply` again. `missingSystemItem` or `duplicateSystemItem`: stop and report, do not fix it by hand.
+   - `error`: fix the file according to the message.
+6. `uv run prep get <file>` and check that the world has what it should.
+7. Add a line to `content/PROGRESS.md`: date, file, name, UUID, status.
 
-## Zasady
+## Rules
 
-- Jeden plik to jeden dokument. Poprawki robisz w tym samym pliku i puszczasz `apply` jeszcze raz.
-- Zapis działa w trybie merge. Pole, którego nie ma w pliku, zostaje w świecie bez zmian. Usunięcie pola z pliku niczego nie kasuje. Żeby wyczyścić pole, wpisz pustą wartość (`""`, `0`, `false`). Usunięcie przedmiotu z `items` nie usuwa go z aktora.
-- Nie zmieniaj ani nie usuwaj `_id` w plikach. Dopisuje je `apply`.
-- Niczego nie kasujesz w świecie. Narzędzie nie ma takiej komendy i tak ma zostać.
-- Pliki obrazów wysyła `apply` przez upload Foundry. Nie edytujesz katalogu danych świata ręcznie i nigdy nie edytujesz plików `.ldb`, `.log`, `MANIFEST`.
-- Jeśli `apply` zgłasza zalogowanych graczy, przerywasz. W trakcie sesji nie pracujesz. Jeśli zgłasza zalogowanego innego GM, pytasz, czy możesz użyć `--allow-gm`.
-- Nie wpisujesz do `items` przedmiotów, które dodaje system: „Unarmed Attack” u agenta, „Vehicle Frame” u pojazdu. Pojawią się same.
-- Nie podawaj `img` dla przedmiotów świata, system dobierze ikonę. Obrazy portretów i handoutów kładziesz w `content/assets/`, w danych ścieżka `prep/...`.
-- Pola `notes`, `description`, `handlerNotes` i treść stron dziennika to HTML (`<p>…</p>`).
-- Statystyki Delta Green: wartości 3–18. Umiejętności: 0–99. Pochodne (`health.max`, `wp.max`, `sanity.max`) liczy system, nie wpisuj ich.
-- Handout to `JournalEntry` ze stronami `text` albo `image`. Typów stron Monk's Enhanced Journal nie używasz, dopóki nie zostaną dodane do tej instrukcji.
-- Scenę (`Scene`) robisz tylko wtedy, gdy lista wprost nazywa pozycję sceną („scena”, „Scene”). Obraz bez takiego słowa, także mapa czy zdjęcie miejsca, to handout `JournalEntry` ze stroną `image`. Gdy nie wiesz, czy to scena, czy handout, pytasz.
-- Scena w pliku to tło i ustawienia sceny, format jak w `examples/scene.json`: `name`, opcjonalnie `navName`, `navigation`, `padding`, i dokładnie jeden poziom w `levels` z `background.src` (`prep/...`, obraz w `content/assets/`). Ściany, światła, tokeny, notatki, kafelki, regiony, dźwięki i rysunki GM robi ręcznie w Foundry: nie wpisujesz ich, `check` je odrzuci. `width` i `height` pomiń, dopisze je `apply` z wymiarów obrazu. `thumb` też pomiń.
-- Każda scena dostaje, jak we wzorze, `grid.type: 0`, `tokenVision: false`, `fog.mode: 0` i `ownership.default: 2`. Domyślne wartości Foundry są pod mapę do walki: siatka na obrazie, wizja tokenów i mgła zasłaniają tło, a gracze nie widzą sceny w nawigacji. Inne wartości wpisujesz tylko wtedy, gdy lista mówi, że to mapa do walki.
-- Gdy coś jest niejasne w liście (statystyki, kto jest kim), pytasz, zamiast zgadywać.
+- One file is one document. Make corrections in the same file and run `apply` again.
+- Writes are merges. A field that is not in the file stays unchanged in the world. Removing a field from the file deletes nothing. To clear a field, write an empty value (`""`, `0`, `false`). Removing an item from `items` does not remove it from the actor.
+- Do not change or remove `_id` in files. `apply` adds them.
+- You never delete anything in the world. The tool has no command to delete documents, and it stays that way. The tool deletes only what it made itself: `smoke` removes the documents of its own test run, and `apply` on a vehicle removes the extra "Vehicle Frame" item that the system adds to the world's Items.
+- `apply` sends image files through the Foundry upload. Do not edit the world data directory by hand, and never edit `.ldb`, `.log`, or `MANIFEST` files.
+- If `apply` reports logged-in players, stop. You do not work during a game session. If it reports another logged-in GM, ask whether you may use `--allow-gm`.
+- Do not put items that the system adds into `items`: "Unarmed Attack" on an agent, "Vehicle Frame" on a vehicle. They appear on their own.
+- Do not set `img` on world items, the system picks the icon. Put portrait and handout images in `content/assets/`, and use the path `prep/...` in the data.
+- The fields `notes`, `description`, `handlerNotes` and the text of journal pages are HTML (`<p>…</p>`).
+- Delta Green statistics: values 3–18. Skills: 0–99. The system computes derived values (`health.max`, `wp.max`, `sanity.max`), do not write them.
+- A handout is a `JournalEntry` with `text` or `image` pages. Do not use Monk's Enhanced Journal page types until they are added to this file.
+- Make a scene (`Scene`) only when the list explicitly calls the entry a scene ("scene", "Scene", or "scena" in a Polish list). An image without that word, including a map or a photo of a place, is a `JournalEntry` handout with an `image` page. If you do not know whether it is a scene or a handout, ask.
+- A scene file holds the background and the scene settings, formatted as in `examples/scene.json`: `name`, optionally `navName`, `navigation`, `padding`, and exactly one level in `levels` with `background.src` (`prep/...`, image in `content/assets/`). The GM makes walls, lights, tokens, notes, tiles, regions, sounds, and drawings by hand in Foundry: do not write them, `check` rejects them. Leave out `width` and `height`, `apply` adds them from the image dimensions. Leave out `thumb` too.
+- Every scene gets, as in the example, `grid.type: 0`, `tokenVision: false`, `fog.mode: 0`, and `ownership.default: 2`. The Foundry defaults are for a battle map: the grid covers the image, token vision and fog hide the background, and players do not see the scene in the navigation. Write other values only when the list says it is a battle map.
+- When something on the list is unclear (statistics, who is who), ask instead of guessing.

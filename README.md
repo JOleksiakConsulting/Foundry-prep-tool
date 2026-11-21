@@ -6,9 +6,11 @@ The tool writes actors, items, handouts, and scenes to a running Foundry VTT wor
 
 The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
 
-The tool is tested with Foundry 14 and the Delta Green system 2.0.1.
+The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Other systems are not supported.
 
-It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep server alive all the time and it runs only when told to. However use it at your own risk, I take no responsibility if The Forge cancels your subscription.
+The tool's messages, error texts, and CLI help are in Polish for now. The documentation, `AGENTS.md`, and the prompts that `generate` sends to the model are in English.
+
+It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
 
 <details>
 <summary><strong>Install tools before you start</strong></summary>
@@ -80,7 +82,7 @@ icacls .env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
 ```
 
 7. In `.env`, set `FOUNDRY_PASSWORD` to the `Prep` password.
-8. Set `FOUNDRY_URL` to the world address. Use address of Foundry running locally (e.g.`http://127.0.0.1:30000`). You can also use an `https://` address on the internet if you're not hosting Foundry on your own machine.
+8. Set `FOUNDRY_URL` to the world address. Use address of Foundry running locally (e.g. `http://127.0.0.1:30000`). You can also use an `https://` address on the internet if you're not hosting Foundry on your own machine.
 9. Do not commit `.env` to Git or share it with others.
 
 ```bash
@@ -99,7 +101,7 @@ There are two ways. They do not depend on each other. You can use one, the other
 
 The assistant must read and write files in this directory and run `uv run prep`. That works in Cursor with this folder open, in Claude Code, in the Claude Desktop app when this folder is attached, and in Codex in the ChatGPT desktop app or the Codex CLI when this folder is the local project.
 
-claude.ai and chatgpt.com in a browser have no access to this directory and cannot run the tool. A Chat chat in the ChatGPT desktop app has no folder either. Claude Desktop works once this folder is attached. Codex works once this folder is a local project: that view has the files and a terminal.
+claude.ai and chatgpt.com in a browser have no access to this directory and cannot run the tool. A regular chat in the ChatGPT desktop app has no folder either. Claude Desktop works once this folder is attached. Codex works once this folder is a local project: that view has the files and a terminal.
 
 ### `prep generate`
 
@@ -169,7 +171,7 @@ If a player is logged in to the world, `apply` stops. If another GM is logged in
 uv run prep apply <file> --allow-gm
 ```
 
-The file sets only the fields that are in the file. Other fields stay as they are. This includes edits made in Foundry. If you delete a key from the file, the tool does not clear that field. To clear a field, set it to `""`, `0`, or `false`. The tool has no delete command.
+The file sets only the fields that are in the file. Other fields stay as they are. This includes edits made in Foundry. If you delete a key from the file, the tool does not clear that field. To clear a field, set it to `""`, `0`, or `false`. The tool has no command to delete documents. It deletes only what it made itself: `smoke` removes the documents of its own test run, and `apply` on a vehicle removes the extra "Vehicle Frame" item that the system adds to the world's Items directory.
 
 Do not put "Unarmed Attack" or "Vehicle Frame" in `items`. The system adds these items. Do not set `img` on a world item. The system selects the icon. Write `notes`, `description`, `handlerNotes`, and journal page text as HTML (`<p>…</p>`).
 
