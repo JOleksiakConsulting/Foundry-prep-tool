@@ -1,0 +1,595 @@
+"""Czysta logika prepu: pliki JSON, assety, porównanie, strażnik sesji."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import secrets
+import string
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+ID_RE = re.compile(r"^[A-Za-z0-9]{16}$")
+ALPHABET = string.ascii_letters + string.digits
+DOCUMENT_NAMES = ("Actor", "Item", "JournalEntry", "Scene")
+EMBEDDED_KEYS = ("items", "pages", "levels")
+DEFAULT_LEVEL_ID = "defaultLevel0000"
+SCENE_MANUAL_KEYS = ("tokens", "walls", "lights", "sounds", "notes", "drawings", "tiles", "regions")
+JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+SYSTEM_ITEM_NAMES = {"Unarmed Attack", "Vehicle Frame"}
+HTML_SUFFIXES = (".notes", ".description", ".handlerNotes", ".text.content")
+SECTION_RE = re.compile(r"^// @name ([A-Z0-9_]+)\s*$", re.MULTILINE)
+
+
+class EnvError(Exception):
+    def __init__(self, message: str, results: list | None = None):
+        super().__init__(message)
+        self.results = results or []
+
+
+def new_id() -> str:
+    return "".join(secrets.choice(ALPHABET) for _ in range(16))
+
+
+def is_valid_id(value) -> bool:
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def apply_result(
+    file: str,
+    *,
+    status: str,
+    action: str | None = None,
+    steps: list | None = None,
+    uuid: str | None = None,
+    reason: str | None = None,
+    mismatches: list | None = None,
+    cleaned_world_items: list | None = None,
+    warnings: list | None = None,
+) -> dict:
+    return {
+        "file": file,
+        "status": status,
+        "action": action,
+        "steps": list(steps or []),
+        "uuid": uuid,
+        "reason": reason,
+        "mismatches": list(mismatches or []),
+        "cleanedWorldItems": list(cleaned_world_items or []),
+        "warnings": list(warnings or []),
+    }
+
+
+def check_result(file: str, *, ok: bool, errors: list, missing_ids: list, will_be: str | None) -> dict:
+    return {
+        "file": file,
+        "ok": ok,
+        "errors": list(errors),
+        "missingIds": list(missing_ids),
+        "willBe": will_be,
+    }
+
+
+def load_js(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    matches = list(SECTION_RE.finditer(text))
+    sections = {}
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        sections[match.group(1)] = text[start:end].strip()
+    return sections
+
+
+def local_check(path: Path, assets_dir: Path) -> dict:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return {"ok": False, "errors": [f"Niepoprawny JSON: {exc}"], "missingIds": [], "document": None}
+    if not isinstance(document, dict):
+        return {"ok": False, "errors": ["Plik JSON musi być obiektem"], "missingIds": [], "document": None}
+    return local_check_document(document, assets_dir=assets_dir, file_label=str(path))
+
+
+def local_check_document(document: dict, *, assets_dir: Path, file_label: str) -> dict:
+    del file_label
+    errors: list[str] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(document, dict):
+        return {"ok": False, "errors": ["Plik JSON musi być obiektem"], "missingIds": [], "document": None}
+    if "documentName" not in document or "data" not in document:
+        errors.append("Brak klucza documentName albo data")
+    document_name = document.get("documentName")
+    if document_name not in DOCUMENT_NAMES:
+        errors.append("documentName musi być Actor, Item, JournalEntry albo Scene")
+    data = document.get("data")
+    if not isinstance(data, dict):
+        errors.append("data musi być obiektem")
+        return {"ok": False, "errors": errors, "missingIds": missing, "document": document}
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        errors.append("data.name jest puste")
+    folder = document.get("folder")
+    if folder is not None and (not isinstance(folder, str) or not folder.strip()):
+        errors.append("folder musi być niepustą nazwą")
+    _note_id(data, "data", missing, errors, seen)
+    for key in EMBEDDED_KEYS:
+        entries = data.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            errors.append(f"data.{key} musi być listą")
+            continue
+        for index, entry in enumerate(entries):
+            path = f"data.{key}[{index}]"
+            if not isinstance(entry, dict):
+                errors.append(f"{path} nie jest obiektem")
+                continue
+            _note_id(entry, path, missing, errors, seen)
+            if key == "items" and (reason := system_item_name(entry)):
+                errors.append(f"Przedmiot systemowy w pliku: {reason} ({path})")
+    if document_name == "Item" and (reason := system_item_name(data)):
+        errors.append(f"Przedmiot systemowy w pliku: {reason} (data)")
+    for ref in iter_prep_refs(document):
+        resolved = resolve_prep_ref(assets_dir, ref)
+        if resolved is None or not resolved.is_file():
+            relative = ref[len("prep/") :]
+            errors.append(f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})")
+    if document_name == "Scene":
+        errors.extend(scene_errors(data, assets_dir))
+    return {"ok": not errors, "errors": errors, "missingIds": missing, "document": document}
+
+
+def scene_errors(data: dict, assets_dir: Path) -> list[str]:
+    errors = []
+    for key in SCENE_MANUAL_KEYS:
+        if key in data:
+            errors.append(f"data.{key}: ściany, światła, tokeny i resztę sceny GM robi ręcznie w Foundry, nie w pliku")
+    if "background" in data:
+        errors.append(
+            "data.background to w Foundry 14 przestarzały odczyt, nie pole sceny. Tło wpisz w data.levels[0].background.src"
+        )
+    if "thumb" in data:
+        errors.append("data.thumb ustawia apply, nie wpisuj go")
+    src = scene_background(data)
+    if src is None:
+        errors.append("Scena ma mieć w data.levels dokładnie jeden poziom z background.src")
+        return errors
+    if not src.startswith("prep/"):
+        errors.append("data.levels[0].background.src musi być ścieżką prep/... do obrazu w content/assets/")
+        return errors
+    given = [key for key in ("width", "height") if key in data]
+    for key in given:
+        value = data[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            errors.append(f"data.{key} musi być dodatnią liczbą całkowitą")
+    if errors:
+        return errors
+    if len(given) == 1:
+        errors.append("Podaj data.width i data.height razem albo żadnego, apply wpisze je z obrazu")
+        return errors
+    path = resolve_prep_ref(assets_dir, src)
+    if path is None or not path.is_file():
+        return errors
+    size = image_size(path)
+    if size is None:
+        if not given:
+            errors.append(f"Nie umiem odczytać wymiarów {src}. Wpisz data.width i data.height")
+        return errors
+    if given:
+        image_ratio = size[0] / size[1]
+        if abs(data["width"] / data["height"] - image_ratio) > 0.01 * image_ratio:
+            errors.append(
+                f"data.width x data.height ({data['width']}x{data['height']}) ma inne proporcje "
+                f"niż obraz ({size[0]}x{size[1]}), tło się rozciągnie"
+            )
+    return errors
+
+
+def scene_background(data: dict) -> str | None:
+    levels = data.get("levels")
+    if not isinstance(levels, list) or len(levels) != 1 or not isinstance(levels[0], dict):
+        return None
+    background = levels[0].get("background")
+    src = background.get("src") if isinstance(background, dict) else None
+    return src if isinstance(src, str) and src else None
+
+
+def fill_scene_size(document: dict, assets_dir: Path) -> tuple[dict, list[str]]:
+    data = document.get("data")
+    if document.get("documentName") != "Scene" or not isinstance(data, dict):
+        return document, []
+    if "width" in data or "height" in data:
+        return document, []
+    src = scene_background(data)
+    path = resolve_prep_ref(assets_dir, src) if src else None
+    size = image_size(path) if path is not None and path.is_file() else None
+    if size is None:
+        return document, []
+    updated = copy.deepcopy(document)
+    rebuilt = {}
+    for key, value in updated["data"].items():
+        if key == "levels":
+            rebuilt["width"], rebuilt["height"] = size
+        rebuilt[key] = value
+    updated["data"] = rebuilt
+    return updated, ["data.width", "data.height"]
+
+
+def image_size(path: Path) -> tuple[int, int] | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return _webp_size(data)
+    if data[:2] == b"\xff\xd8":
+        return _jpeg_size(data)
+    return None
+
+
+def _webp_size(data: bytes) -> tuple[int, int] | None:
+    chunk = data[12:16]
+    if chunk == b"VP8X" and len(data) >= 30:
+        return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+    if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        bits = int.from_bytes(data[21:25], "little")
+        return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+    if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        return int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF
+    return None
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int] | None:
+    index = 2
+    while index + 9 <= len(data):
+        if data[index] != 0xFF:
+            return None
+        marker = data[index + 1]
+        if marker == 0xFF:
+            index += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            index += 2
+            continue
+        if marker in JPEG_SOF_MARKERS:
+            return int.from_bytes(data[index + 7 : index + 9], "big"), int.from_bytes(data[index + 5 : index + 7], "big")
+        index += 2 + int.from_bytes(data[index + 2 : index + 4], "big")
+    return None
+
+
+def system_item_name(item: dict) -> str | None:
+    name = item.get("name")
+    if isinstance(name, str) and name in SYSTEM_ITEM_NAMES:
+        return name
+    flags = item.get("flags")
+    delta = flags.get("deltagreen") if isinstance(flags, dict) else None
+    if isinstance(delta, dict) and ("SystemName" in delta or "AutoAdded" in delta):
+        return name if isinstance(name, str) and name else "flaga deltagreen"
+    return None
+
+
+def _note_id(obj: dict, path: str, missing: list[str], errors: list[str], seen: set[str]) -> None:
+    if "_id" not in obj or obj.get("_id") is None:
+        missing.append(path)
+        return
+    value = obj.get("_id")
+    if not is_valid_id(value):
+        errors.append(f"Zły format _id na {path}: {value!r}")
+        return
+    if value in seen:
+        errors.append(f"Powtórzone _id w pliku: {value}")
+    seen.add(value)
+
+
+def iter_prep_refs(value):
+    if isinstance(value, str):
+        if value.startswith("prep/"):
+            yield value
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from iter_prep_refs(item)
+        return
+    if isinstance(value, list):
+        for item in value:
+            yield from iter_prep_refs(item)
+
+
+def resolve_prep_ref(assets_dir: Path, ref: str) -> Path | None:
+    if not ref.startswith("prep/"):
+        return None
+    relative = ref[len("prep/") :]
+    if not relative or relative.endswith("/"):
+        return None
+    parts = Path(relative).parts
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    root = assets_dir.resolve()
+    candidate = (root / Path(*parts)).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def assign_missing_ids(document: dict) -> tuple[dict, list[str]]:
+    updated = copy.deepcopy(document)
+    missing: list[str] = []
+    data, added = _put_id(updated["data"])
+    updated["data"] = data
+    if added:
+        missing.append("data")
+    scene = updated.get("documentName") == "Scene"
+    for key in EMBEDDED_KEYS:
+        entries = data.get(key)
+        if not isinstance(entries, list):
+            continue
+        rewritten = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                rewritten.append(entry)
+                continue
+            fixed = DEFAULT_LEVEL_ID if scene and key == "levels" and index == 0 else None
+            entry, added = _put_id(entry, fixed)
+            rewritten.append(entry)
+            if added:
+                missing.append(f"data.{key}[{index}]")
+        data[key] = rewritten
+    return updated, missing
+
+
+def _put_id(obj: dict, fixed: str | None = None) -> tuple[dict, bool]:
+    if is_valid_id(obj.get("_id")):
+        return obj, False
+    fresh = {"_id": fixed or new_id()}
+    for key, value in obj.items():
+        if key == "_id":
+            continue
+        fresh[key] = value
+    return fresh, True
+
+
+def with_temporary_ids(data: dict) -> dict:
+    updated, _missing = assign_missing_ids({"documentName": "Actor", "data": copy.deepcopy(data)})
+    return updated["data"]
+
+
+def write_json_atomic(path: Path, document: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(payload, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def asset_files(assets_dir: Path) -> list[dict]:
+    if not assets_dir.is_dir():
+        return []
+    files = []
+    for src in assets_dir.rglob("*"):
+        relative_path = src.relative_to(assets_dir)
+        if not src.is_file() or any(part.startswith(".") for part in relative_path.parts):
+            continue
+        relative = relative_path.as_posix()
+        parent = relative_path.parent.as_posix()
+        stat = src.stat()
+        files.append(
+            {
+                "target": "prep" if parent == "." else f"prep/{parent}",
+                "name": src.name,
+                "path": f"prep/{relative}",
+                "size": stat.st_size,
+                "mtime": stat.st_mtime_ns,
+                "file": src,
+            }
+        )
+    files.sort(key=lambda item: item["path"])
+    return files
+
+
+def pending_uploads(files: list[dict], remote_paths: set[str], index: dict) -> list[dict]:
+    pending = []
+    for item in files:
+        known = index.get(item["path"])
+        unchanged = (
+            isinstance(known, dict)
+            and known.get("size") == item["size"]
+            and known.get("mtime") == item["mtime"]
+        )
+        if item["path"] in remote_paths and unchanged:
+            continue
+        pending.append(item)
+    return pending
+
+
+def normalize_remote_paths(values: list) -> set[str]:
+    found = set()
+    for value in values:
+        if isinstance(value, str) and value:
+            found.add(normalize_remote_path(value))
+    return found
+
+
+def normalize_remote_path(value: str) -> str:
+    raw = unquote(value.split("?", 1)[0].split("#", 1)[0])
+    if "://" in raw:
+        raw = urlparse(raw).path
+    raw = raw.lstrip("/")
+    marker = raw.find("prep/")
+    if marker >= 0:
+        return raw[marker:]
+    return raw
+
+
+def game_url(base: str, redirect: str | None) -> str:
+    target = redirect or "/game"
+    if target.startswith(("http://", "https://")):
+        return target
+    if not target.startswith("/"):
+        target = "/" + target
+    return base.rstrip("/") + target
+
+
+def load_upload_index(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_upload_index(path: Path, index: dict) -> None:
+    write_json_atomic(path, index)
+
+
+def normalize_ws(value: str) -> str:
+    return " ".join(value.split())
+
+
+def is_html_path(path: str) -> bool:
+    return path.endswith(HTML_SUFFIXES)
+
+
+def compare_document(file_doc: dict, actual: dict) -> tuple[list[dict], list[str]]:
+    mismatches: list[dict] = []
+    warnings: list[str] = []
+    compare_values(file_doc.get("data"), actual, "data", mismatches, warnings)
+    return mismatches, warnings
+
+
+def compare_values(expected, actual, path: str, mismatches: list[dict], warnings: list[str]) -> None:
+    if is_html_path(path) and isinstance(expected, str) and isinstance(actual, str):
+        if normalize_ws(expected) != normalize_ws(actual):
+            warnings.append(f"htmlNormalized: {path}")
+        return
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            mismatches.append({"path": path, "expected": expected, "actual": actual})
+            return
+        for key, value in expected.items():
+            child = f"{path}.{key}" if path else key
+            if key not in actual:
+                mismatches.append({"path": child, "expected": value, "actual": None})
+            else:
+                compare_values(value, actual[key], child, mismatches, warnings)
+        return
+    if isinstance(expected, list):
+        if _is_embedded_list(expected):
+            if not isinstance(actual, list):
+                mismatches.append({"path": path, "expected": expected, "actual": actual})
+                return
+            by_id = {
+                item.get("_id"): item
+                for item in actual
+                if isinstance(item, dict) and item.get("_id") is not None
+            }
+            for index, item in enumerate(expected):
+                child = f"{path}[{index}]"
+                found = by_id.get(item.get("_id"))
+                if found is None:
+                    mismatches.append({"path": child, "expected": item.get("_id"), "actual": None})
+                else:
+                    compare_values(item, found, child, mismatches, warnings)
+            return
+        if expected != actual:
+            mismatches.append({"path": path, "expected": expected, "actual": actual})
+        return
+    if expected != actual:
+        mismatches.append({"path": path, "expected": expected, "actual": actual})
+
+
+def _is_embedded_list(value: list) -> bool:
+    return bool(value) and all(isinstance(item, dict) and "_id" in item for item in value)
+
+
+def guard_from_users(users: list[dict], allow_gm: bool) -> list[str]:
+    players = [user["name"] for user in users if not user.get("isGM")]
+    gamemasters = [user["name"] for user in users if user.get("isGM")]
+    if players:
+        names = ", ".join(players)
+        raise EnvError(f"Gracze są zalogowani: {names}. W trakcie sesji prep nie działa.")
+    if gamemasters and not allow_gm:
+        names = ", ".join(gamemasters)
+        raise EnvError(
+            f"Zalogowany jest też GM: {names}. Drugi GM może równocześnie edytować świat."
+        )
+    if gamemasters:
+        return [f"otherGmActive: {', '.join(gamemasters)}"]
+    return []
+
+
+def build_chat_body(model: str, messages: list[dict]) -> dict:
+    return {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.4,
+        "max_tokens": 4000,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {"type": "json_object"},
+    }
+
+
+def extract_json_object(text: str) -> dict:
+    raw = text.strip()
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        raw = "\n".join(lines).strip()
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Odpowiedź modelu nie jest obiektem JSON")
+    return value
+
+
+def rules_from_agents(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    marker = "## Zasady"
+    if marker not in text:
+        raise ValueError("AGENTS.md nie ma sekcji Zasady")
+    return text.split(marker, 1)[1].strip()
+
+
+def initial_messages(
+    *,
+    rules: str,
+    schema: dict,
+    example: dict,
+    document_name: str,
+    type_name: str,
+    name: str,
+    brief: str,
+) -> list[dict]:
+    system = (
+        "Tworzysz jeden plik prepu Foundry jako JSON. "
+        "Zwróć wyłącznie obiekt JSON z kluczami documentName, opcjonalnie folder i data. "
+        "Nie dodawaj markdown.\n\n## Zasady\n"
+        + rules
+    )
+    user = "\n".join(
+        [
+            f"documentName: {document_name}",
+            f"typ: {type_name}",
+            f"nazwa: {name}",
+            f"opis: {brief}",
+            "",
+            "Schemat typu (toObject, używaj tylko tych kluczy):",
+            json.dumps(schema, ensure_ascii=False, indent=2),
+            "",
+            "Przykład pliku:",
+            json.dumps(example, ensure_ascii=False, indent=2),
+        ]
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]

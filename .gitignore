@@ -1,0 +1,25 @@
+.env
+.venv/
+artifacts/
+*.egg-info/
+build/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Własne pliki sesji. Zostają lokalnie i nie wchodzą do repozytorium narzędzia.
+# Puste .gitkeep trzymają content/ oraz actors, items, journal i scenes. Reszta plików zostaje ignorowana.
+/content/*
+!/content/.gitkeep
+!/content/actors/
+!/content/items/
+!/content/journal/
+!/content/scenes/
+/content/actors/*
+/content/items/*
+/content/journal/*
+/content/scenes/*
+!/content/actors/.gitkeep
+!/content/items/.gitkeep
+!/content/journal/.gitkeep
+!/content/scenes/.gitkeep

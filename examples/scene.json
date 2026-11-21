@@ -1,0 +1,29 @@
+{
+  "documentName": "Scene",
+  "folder": "Przykłady",
+  "data": {
+    "_id": "SceneExample0001",
+    "name": "Przykładowa scena",
+    "navigation": true,
+    "padding": 0,
+    "grid": {
+      "type": 0
+    },
+    "tokenVision": false,
+    "fog": {
+      "mode": 0
+    },
+    "ownership": {
+      "default": 2
+    },
+    "levels": [
+      {
+        "_id": "defaultLevel0000",
+        "name": "Tło",
+        "background": {
+          "src": "prep/przykladowa-scena.png"
+        }
+      }
+    ]
+  }
+}

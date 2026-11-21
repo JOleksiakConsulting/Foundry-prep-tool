@@ -1,0 +1,562 @@
+import copy
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import logic
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def npc(**overrides):
+    data = {
+        "documentName": "Actor",
+        "folder": "Przykłady",
+        "data": {
+            "_id": "NpcExample000001",
+            "name": "Przykładowa postać",
+            "type": "npc",
+            "items": [
+                {
+                    "_id": "NpcWeapon0000001",
+                    "name": "Przykładowa broń",
+                    "type": "weapon",
+                }
+            ],
+        },
+    }
+    data.update(overrides)
+    return data
+
+
+class LocalCheckTests(unittest.TestCase):
+    def test_valid_document_is_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(npc(), assets_dir=Path(tmp), file_label="npc.json")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["missingIds"], [])
+
+    def test_missing_ids_are_not_an_error(self):
+        doc = npc()
+        del doc["data"]["_id"]
+        del doc["data"]["items"][0]["_id"]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["missingIds"], ["data", "data.items[0]"])
+
+    def test_bad_id_format_is_an_error(self):
+        doc = npc()
+        doc["data"]["_id"] = "za-krótki"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("data" in err and "_id" in err for err in result["errors"]))
+
+    def test_duplicate_id_is_an_error(self):
+        doc = npc()
+        doc["data"]["items"][0]["_id"] = doc["data"]["_id"]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("Powtórzone" in err for err in result["errors"]))
+
+    def test_unarmed_attack_is_an_error(self):
+        doc = npc()
+        doc["data"]["items"].append({"_id": "UnarmedAttack0001", "name": "Unarmed Attack", "type": "weapon"})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("Unarmed Attack" in err for err in result["errors"]))
+
+    def test_vehicle_frame_is_an_error(self):
+        doc = npc()
+        doc["data"]["type"] = "vehicle"
+        doc["data"]["items"] = [{"_id": "VehicleFrame00001", "name": "Vehicle Frame", "type": "armor"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="veh.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("Vehicle Frame" in err for err in result["errors"]))
+
+    def test_system_flag_is_an_error(self):
+        doc = npc()
+        doc["data"]["items"][0]["flags"] = {"deltagreen": {"SystemName": "unarmed-attack"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("systemow" in err.lower() for err in result["errors"]))
+
+    def test_missing_asset_is_an_error(self):
+        doc = npc()
+        doc["data"]["img"] = "prep/brak.png"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("prep/brak.png" in err for err in result["errors"]))
+
+    def test_present_asset_is_ok(self):
+        doc = npc()
+        doc["data"]["img"] = "prep/portret.png"
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "portret.png"
+            asset.write_bytes(b"png")
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_path_traversal_is_an_error(self):
+        doc = npc()
+        doc["data"]["img"] = "prep/../sekret.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+
+    def test_check_does_not_change_file_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "npc.json"
+            doc = npc()
+            del doc["data"]["_id"]
+            path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            before = sha(path)
+            result = logic.local_check(path, assets_dir=Path(tmp) / "assets")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["missingIds"], ["data"])
+            self.assertEqual(sha(path), before)
+
+    def test_invalid_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text("{", encoding="utf-8")
+            result = logic.local_check(path, assets_dir=Path(tmp))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["errors"])
+
+    def test_empty_name_is_an_error(self):
+        doc = npc()
+        doc["data"]["name"] = "  "
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+
+    def test_document_name_must_be_allowed(self):
+        doc = npc()
+        doc["documentName"] = "Playlist"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("Actor" in err for err in result["errors"]))
+
+    def test_examples_pass_local_check(self):
+        root = Path(__file__).resolve().parents[1]
+        assets = root / "content" / "assets"
+        for name in ("npc.json", "tome.json", "handout.json"):
+            result = logic.local_check(root / "examples" / name, assets_dir=assets)
+            self.assertTrue(result["ok"], (name, result["errors"]))
+            self.assertEqual(result["missingIds"], [])
+
+    def test_scene_example_passes_local_check(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "przykladowa-scena.png").write_bytes(png_bytes(2048, 1536))
+            result = logic.local_check(root / "examples" / "scene.json", assets_dir=Path(tmp))
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["missingIds"], [])
+
+
+def png_bytes(width: int, height: int) -> bytes:
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + ihdr + b"\x00" * 4
+
+
+def jpeg_bytes(width: int, height: int) -> bytes:
+    app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\x00" + b"\x00" * 9
+    sof = b"\xff\xc2" + (11).to_bytes(2, "big") + b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x01\x01\x11\x00"
+    return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
+
+
+def webp_bytes(chunk: bytes, payload: bytes) -> bytes:
+    body = b"WEBP" + chunk + len(payload).to_bytes(4, "little") + payload
+    return b"RIFF" + len(body).to_bytes(4, "little") + body
+
+
+def scene(**overrides):
+    data = {
+        "_id": "SceneTest0000001",
+        "name": "Przykładowa scena",
+        "levels": [{"_id": logic.DEFAULT_LEVEL_ID, "name": "Tło", "background": {"src": "prep/scena.png"}}],
+    }
+    data.update(overrides)
+    return {"documentName": "Scene", "folder": "Przykłady", "data": data}
+
+
+class SceneTests(unittest.TestCase):
+    def check(self, doc, image=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "scena.png").write_bytes(image or png_bytes(2048, 1536))
+            return logic.local_check_document(doc, assets_dir=Path(tmp), file_label="scene.json")
+
+    def test_image_size_reads_png_jpeg_webp_and_gif(self):
+        cases = {
+            "a.png": png_bytes(2048, 1536),
+            "a.jpg": jpeg_bytes(1712, 1760),
+            "x.webp": webp_bytes(b"VP8X", b"\x00" * 4 + (2047).to_bytes(3, "little") + (1023).to_bytes(3, "little")),
+            "l.webp": webp_bytes(b"VP8L", b"\x2f" + (799 | (599 << 14)).to_bytes(4, "little") + b"\x00"),
+            "v.webp": webp_bytes(b"VP8 ", b"\x00" * 3 + b"\x9d\x01\x2a" + (640).to_bytes(2, "little") + (480).to_bytes(2, "little")),
+            "a.gif": b"GIF89a" + (320).to_bytes(2, "little") + (200).to_bytes(2, "little") + b"\x00" * 3,
+            "a.txt": b"to nie obraz",
+        }
+        expected = {
+            "a.png": (2048, 1536),
+            "a.jpg": (1712, 1760),
+            "x.webp": (2048, 1024),
+            "l.webp": (800, 600),
+            "v.webp": (640, 480),
+            "a.gif": (320, 200),
+            "a.txt": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload in cases.items():
+                path = Path(tmp) / name
+                path.write_bytes(payload)
+                self.assertEqual(logic.image_size(path), expected[name], name)
+
+    def test_valid_scene_is_ok(self):
+        result = self.check(scene())
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_scaled_size_with_same_ratio_is_ok(self):
+        result = self.check(scene(width=4096, height=3072))
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_size_with_other_ratio_is_an_error(self):
+        result = self.check(scene(width=4000, height=3000 + 200))
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("proporcje" in err for err in result["errors"]))
+
+    def test_only_one_dimension_is_an_error(self):
+        result = self.check(scene(width=2048))
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("razem" in err for err in result["errors"]))
+
+    def test_manual_parts_are_rejected_even_when_empty(self):
+        for key in logic.SCENE_MANUAL_KEYS:
+            result = self.check(scene(**{key: []}))
+            self.assertFalse(result["ok"], key)
+            self.assertTrue(any(f"data.{key}" in err for err in result["errors"]), key)
+
+    def test_old_background_field_is_rejected(self):
+        doc = scene(background={"src": "prep/scena.png"})
+        result = self.check(doc)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("levels[0].background.src" in err for err in result["errors"]))
+
+    def test_thumb_is_rejected(self):
+        result = self.check(scene(thumb="prep/scena.png"))
+        self.assertFalse(result["ok"])
+
+    def test_scene_needs_exactly_one_level_with_background(self):
+        for levels in (None, [], [{"name": "A"}], [{"background": {"src": "prep/scena.png"}}] * 2):
+            doc = scene()
+            if levels is None:
+                del doc["data"]["levels"]
+            else:
+                doc["data"]["levels"] = levels
+            result = self.check(doc)
+            self.assertFalse(result["ok"], levels)
+
+    def test_background_must_be_a_prep_path(self):
+        doc = scene()
+        doc["data"]["levels"][0]["background"]["src"] = "assets/scena.webp"
+        result = self.check(doc)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("prep/" in err for err in result["errors"]))
+
+    def test_unreadable_image_needs_explicit_size(self):
+        result = self.check(scene(), image=b"nie obraz")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("wymiarów" in err for err in result["errors"]))
+        result = self.check(scene(width=100, height=100), image=b"nie obraz")
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_fill_size_puts_image_size_before_levels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "scena.png").write_bytes(png_bytes(1712, 1760))
+            doc = scene()
+            updated, filled = logic.fill_scene_size(doc, Path(tmp))
+            self.assertEqual(filled, ["data.width", "data.height"])
+            self.assertEqual((updated["data"]["width"], updated["data"]["height"]), (1712, 1760))
+            self.assertEqual(list(updated["data"].keys()), ["_id", "name", "width", "height", "levels"])
+            self.assertNotIn("width", doc["data"])
+            given = scene(width=3424, height=3520)
+            self.assertEqual(logic.fill_scene_size(given, Path(tmp)), (given, []))
+            self.assertEqual(logic.fill_scene_size(npc(), Path(tmp)), (npc(), []))
+
+    def test_first_level_gets_the_default_level_id(self):
+        doc = scene()
+        del doc["data"]["_id"]
+        del doc["data"]["levels"][0]["_id"]
+        updated, missing = logic.assign_missing_ids(doc)
+        self.assertEqual(missing, ["data", "data.levels[0]"])
+        self.assertEqual(updated["data"]["levels"][0]["_id"], logic.DEFAULT_LEVEL_ID)
+
+
+class IdAssignmentTests(unittest.TestCase):
+    def test_assigns_missing_ids_and_preserves_key_order_and_unicode(self):
+        doc = {
+            "documentName": "Actor",
+            "folder": "Notatki",
+            "data": {
+                "name": "Żółć",
+                "type": "npc",
+                "system": {"notes": "<p>zażółć</p>"},
+                "items": [{"name": "Lina", "type": "gear"}],
+            },
+        }
+        updated, missing = logic.assign_missing_ids(doc)
+        self.assertEqual(missing, ["data", "data.items[0]"])
+        self.assertTrue(logic.is_valid_id(updated["data"]["_id"]))
+        self.assertTrue(logic.is_valid_id(updated["data"]["items"][0]["_id"]))
+        self.assertEqual(list(updated["data"].keys())[0], "_id")
+        self.assertEqual(list(updated.keys()), ["documentName", "folder", "data"])
+        self.assertEqual(updated["data"]["name"], "Żółć")
+        self.assertNotIn("_id", doc["data"])
+
+    def test_atomic_write_replaces_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.json"
+            logic.write_json_atomic(path, {"name": "Żółć", "n": 1})
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("Żółć", text)
+            self.assertNotIn("\\u", text)
+            self.assertEqual(json.loads(text), {"name": "Żółć", "n": 1})
+            self.assertTrue(text.endswith("\n"))
+            self.assertEqual(text, '{\n  "name": "Żółć",\n  "n": 1\n}\n')
+
+
+class AssetUploadTests(unittest.TestCase):
+    def test_lists_files_and_skips_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            src = assets / "handouty" / "list.png"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"obraz")
+            (assets / ".hidden").write_bytes(b"nie")
+            (assets / "folder").mkdir()
+            (assets / "folder" / ".keep").write_bytes(b"nie")
+            files = logic.asset_files(assets)
+        self.assertEqual([item["path"] for item in files], ["prep/handouty/list.png"])
+        self.assertEqual(files[0]["target"], "prep/handouty")
+        self.assertEqual(files[0]["name"], "list.png")
+        self.assertEqual(files[0]["size"], len(b"obraz"))
+
+    def test_file_in_assets_root_targets_prep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            (assets / "a.png").write_bytes(b"x")
+            files = logic.asset_files(assets)
+        self.assertEqual(files[0]["target"], "prep")
+        self.assertEqual(files[0]["path"], "prep/a.png")
+
+    def test_missing_assets_dir_lists_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(logic.asset_files(Path(tmp) / "brak"), [])
+
+    def test_pending_skips_only_when_remote_copy_matches_the_index(self):
+        item = {"path": "prep/a.png", "size": 5, "mtime": 10, "target": "prep", "name": "a.png"}
+        remote = {"prep/a.png"}
+        index = {"prep/a.png": {"size": 5, "mtime": 10}}
+        self.assertEqual(logic.pending_uploads([item], remote, index), [])
+        self.assertEqual(logic.pending_uploads([item], set(), index), [item])
+        self.assertEqual(logic.pending_uploads([item], remote, {}), [item])
+        changed = {**item, "mtime": 11}
+        self.assertEqual(logic.pending_uploads([changed], remote, index), [changed])
+
+    def test_normalize_remote_paths_keeps_the_prep_suffix(self):
+        self.assertEqual(
+            logic.normalize_remote_paths(
+                [
+                    "https://host/prep/a.png?x=1",
+                    "/prep/b.png",
+                    "https://assets.forge-vtt.com/99/prep/c.png",
+                    "prep/d.png",
+                ]
+            ),
+            {"prep/a.png", "prep/b.png", "prep/c.png", "prep/d.png"},
+        )
+
+    def test_game_url_accepts_a_path_or_an_absolute_redirect(self):
+        self.assertEqual(logic.game_url("https://h.example", "/game"), "https://h.example/game")
+        self.assertEqual(logic.game_url("https://h.example/", None), "https://h.example/game")
+        self.assertEqual(logic.game_url("https://h.example", "game"), "https://h.example/game")
+        self.assertEqual(
+            logic.game_url("https://h.example", "https://cdn.example/game"),
+            "https://cdn.example/game",
+        )
+
+
+class CompareTests(unittest.TestCase):
+    def test_ignores_keys_absent_from_the_file(self):
+        expected = {"documentName": "Actor", "data": {"_id": "A" * 16, "name": "A", "type": "npc"}}
+        actual = {"_id": "A" * 16, "name": "A", "type": "npc", "system": {"health": {"max": 10}}}
+        mismatches, warnings = logic.compare_document(expected, actual)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(warnings, [])
+
+    def test_reports_changed_and_missing_keys(self):
+        expected = {"documentName": "Actor", "data": {"name": "A", "system": {"sytem": 1}}}
+        actual = {"name": "B", "system": {}}
+        mismatches, _warnings = logic.compare_document(expected, actual)
+        paths = {item["path"] for item in mismatches}
+        self.assertIn("data.name", paths)
+        self.assertIn("data.system.sytem", paths)
+
+    def test_compares_embedded_by_id_and_ignores_extras(self):
+        expected = {
+            "documentName": "Actor",
+            "data": {
+                "items": [
+                    {"_id": "B" * 16, "name": "Broń"},
+                ]
+            },
+        }
+        actual = {
+            "items": [
+                {"_id": "C" * 16, "name": "Unarmed Attack"},
+                {"_id": "B" * 16, "name": "Broń", "img": "ikona.svg"},
+            ]
+        }
+        mismatches, _warnings = logic.compare_document(expected, actual)
+        self.assertEqual(mismatches, [])
+
+    def test_html_whitespace_matches_but_sanitized_html_is_a_warning(self):
+        expected = {"documentName": "Actor", "data": {"system": {"notes": "<p>Ala</p>"}}}
+        same, warnings = logic.compare_document(
+            expected, {"system": {"notes": "<p>Ala</p>\n"}}
+        )
+        self.assertEqual(same, [])
+        self.assertEqual(warnings, [])
+        mismatches, warnings = logic.compare_document(
+            expected, {"system": {"notes": "<p class=\"x\">Ala</p>"}}
+        )
+        self.assertEqual(mismatches, [])
+        self.assertEqual(warnings, ["htmlNormalized: data.system.notes"])
+
+    def test_journal_html_path(self):
+        expected = {
+            "documentName": "JournalEntry",
+            "data": {"pages": [{"_id": "D" * 16, "text": {"content": "<p>A</p>"}}]},
+        }
+        mismatches, warnings = logic.compare_document(
+            expected,
+            {"pages": [{"_id": "D" * 16, "text": {"content": "<p>B</p>"}}]},
+        )
+        self.assertEqual(mismatches, [])
+        self.assertEqual(warnings, ["htmlNormalized: data.pages[0].text.content"])
+
+
+class GuardTests(unittest.TestCase):
+    def test_players_always_block(self):
+        with self.assertRaises(logic.EnvError) as caught:
+            logic.guard_from_users([{"name": "Ewa", "isGM": False}], allow_gm=True)
+        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
+        self.assertIn("W trakcie sesji prep nie działa.", str(caught.exception))
+
+    def test_other_gm_blocks_without_flag(self):
+        with self.assertRaises(logic.EnvError) as caught:
+            logic.guard_from_users([{"name": "Mistrz", "isGM": True}], allow_gm=False)
+        self.assertIn("Zalogowany jest też GM: Mistrz", str(caught.exception))
+        self.assertIn("Drugi GM może równocześnie edytować świat.", str(caught.exception))
+
+    def test_allow_gm_returns_warning(self):
+        warnings = logic.guard_from_users(
+            [{"name": "Mistrz", "isGM": True}, {"name": "Asystent", "isGM": True}],
+            allow_gm=True,
+        )
+        self.assertEqual(warnings, ["otherGmActive: Mistrz, Asystent"])
+
+    def test_nobody_else_is_quiet(self):
+        self.assertEqual(logic.guard_from_users([], allow_gm=False), [])
+
+
+class JsAndGenerateTests(unittest.TestCase):
+    def test_js_sections_exist(self):
+        root = Path(__file__).resolve().parents[1]
+        sections = logic.load_js(root / "foundry_page.js")
+        expected = {
+            "LOGIN",
+            "OTHER_USERS",
+            "DOCTOR",
+            "SCHEMA",
+            "LIST",
+            "GET",
+            "VALIDATE",
+            "UPSERT",
+            "AGENT_STATE",
+            "VEHICLE_STATE",
+            "WORLD_FRAMES",
+            "CALL_UNARMED",
+            "CALL_VEHICLE",
+            "DELETE_FRAMES",
+            "DELETE_CREATED",
+            "LIST_REMOTE",
+            "UPLOAD_ASSET",
+        }
+        self.assertTrue(expected <= set(sections))
+        self.assertIn('action: "join"', sections["LOGIN"])
+        self.assertIn("keepId: true", sections["UPSERT"])
+        self.assertIn("debug-fail-after", sections["UPSERT"])
+        self.assertNotIn("@name AGENT_STATE", sections["UPSERT"])
+        self.assertIn("FilePicker.upload", sections["UPLOAD_ASSET"])
+        self.assertIn('notify: false', sections["UPLOAD_ASSET"])
+
+    def test_temporary_ids_do_not_mutate_source(self):
+        doc = npc()
+        del doc["data"]["_id"]
+        original = copy.deepcopy(doc)
+        filled = logic.with_temporary_ids(doc["data"])
+        self.assertNotIn("_id", doc["data"])
+        self.assertEqual(doc, original)
+        self.assertTrue(logic.is_valid_id(filled["_id"]))
+
+    def test_chat_body_disables_thinking(self):
+        body = logic.build_chat_body("gemma4", [{"role": "user", "content": "x"}])
+        self.assertEqual(body["temperature"], 0.4)
+        self.assertEqual(body["max_tokens"], 4000)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertEqual(body["model"], "gemma4")
+
+    def test_extract_json_from_fence(self):
+        parsed = logic.extract_json_object('```json\n{"documentName": "Actor"}\n```')
+        self.assertEqual(parsed["documentName"], "Actor")
+
+    def test_rules_come_from_agents(self):
+        root = Path(__file__).resolve().parents[1]
+        rules = logic.rules_from_agents(root / "AGENTS.md")
+        self.assertIn("Unarmed Attack", rules)
+        self.assertIn("Vehicle Frame", rules)
+        messages = logic.initial_messages(
+            rules=rules,
+            schema={"name": "_"},
+            example={"documentName": "Actor"},
+            document_name="Actor",
+            type_name="npc",
+            name="Anna",
+            brief="strażniczka",
+        )
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("Unarmed Attack", messages[0]["content"])
+        self.assertIn("Anna", messages[1]["content"])
+        self.assertIn("strażniczka", messages[1]["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

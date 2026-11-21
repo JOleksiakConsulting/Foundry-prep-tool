@@ -1,0 +1,1185 @@
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import logic
+import prep
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ScriptedSession:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+
+    async def evaluate(self, name, arg=None):
+        self.calls.append((name, arg))
+        value = self.handler(name, arg, self.calls)
+        if asyncio.iscoroutine(value):
+            return await value
+        return value
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class ApplyTests(unittest.TestCase):
+    def test_create_then_second_apply_updates_without_duplicating(self):
+        world = {}
+
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                exists = arg["data"]["_id"] in world
+                return {"errors": [], "exists": exists, "existingType": world.get(arg["data"]["_id"], {}).get("type")}
+            if name == "UPSERT":
+                data = json.loads(json.dumps(arg["data"]))
+                doc_id = data["_id"]
+                if doc_id not in world:
+                    world[doc_id] = data
+                    return {
+                        "action": "created",
+                        "steps": ["create"],
+                        "id": doc_id,
+                        "uuid": f"Actor.{doc_id}",
+                        "type": "npc",
+                    }
+                world[doc_id].update({k: v for k, v in data.items() if k != "items"})
+                return {
+                    "action": "updated",
+                    "steps": ["update", "updateEmbedded"],
+                    "id": doc_id,
+                    "uuid": f"Actor.{doc_id}",
+                    "type": "npc",
+                }
+            if name == "GET":
+                return {"data": world[arg["id"]]}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="npc.json",
+            document={
+                "documentName": "Actor",
+                "folder": "NPC",
+                "data": {
+                    "_id": "A" * 16,
+                    "name": "Anna",
+                    "type": "npc",
+                    "items": [{"_id": "B" * 16, "name": "Lina", "type": "gear"}],
+                },
+            },
+        )
+        session = ScriptedSession(handler)
+        first = run(
+            prep.apply_in_session(
+                session, [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )
+        self.assertEqual(first[0]["status"], "ok")
+        self.assertEqual(first[0]["action"], "created")
+        second = run(
+            prep.apply_in_session(
+                session, [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )
+        self.assertEqual(second[0]["status"], "ok")
+        self.assertEqual(second[0]["action"], "updated")
+        self.assertEqual(len(world["A" * 16]["items"]), 1)
+
+    def test_players_block_before_upsert(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return [{"name": "Ewa", "isGM": False}]
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(file="a.json", document={"documentName": "Item", "data": {"_id": "C" * 16, "name": "X", "type": "gear"}})
+        with self.assertRaises(logic.EnvError) as caught:
+            run(
+                prep.apply_in_session(
+                    ScriptedSession(handler),
+                    [job],
+                    allow_gm=True,
+                    fail_after=None,
+                    poll_timeout=0,
+                    poll_interval=0,
+                    settle_seconds=0,
+                )
+            )
+        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
+
+    def test_allow_gm_warns_and_continues(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return [{"name": "Mistrz", "isGM": True}]
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Item." + arg["data"]["_id"], "type": "gear"}
+            if name == "GET":
+                return {"data": {"_id": "D" * 16, "name": "X", "type": "gear"}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="item.json",
+            document={"documentName": "Item", "data": {"_id": "D" * 16, "name": "X", "type": "gear"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler),
+                [job],
+                allow_gm=True,
+                fail_after=None,
+                poll_timeout=0,
+                poll_interval=0,
+                settle_seconds=0,
+            )
+        )[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("otherGmActive: Mistrz", result["warnings"])
+
+    def test_validation_error_does_not_upsert(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": ["Actor: nieznany typ npcc. Dostępne: npc, agent"], "exists": False, "existingType": None}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="bad.json",
+            document={"documentName": "Actor", "data": {"_id": "E" * 16, "name": "Z", "type": "npcc"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("npcc", result["reason"])
+        self.assertIn("npc, agent", result["reason"])
+
+    def test_foreign_document_is_error(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"error": f"{arg['data']['_id']} istnieje jako Item, plik mówi Actor", "stepsDone": []}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="clash.json",
+            document={"documentName": "Actor", "data": {"_id": "F" * 16, "name": "Z", "type": "npc"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["steps"], [])
+        self.assertIn("istnieje jako Item", result["reason"])
+
+    def test_debug_fail_after_update_is_partial_and_retry_is_ok(self):
+        phase = {"fail": True}
+        stored = {}
+
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": True, "existingType": "npc"}
+            if name == "UPSERT":
+                if phase["fail"]:
+                    phase["fail"] = False
+                    stored["name"] = arg["data"]["name"]
+                    return {
+                        "error": "debug-fail-after update",
+                        "stepsDone": ["update"],
+                        "id": arg["data"]["_id"],
+                        "uuid": "Actor." + arg["data"]["_id"],
+                        "type": "npc",
+                    }
+                stored["items"] = arg["data"]["items"]
+                return {
+                    "action": "updated",
+                    "steps": ["update", "createEmbedded"],
+                    "id": arg["data"]["_id"],
+                    "uuid": "Actor." + arg["data"]["_id"],
+                    "type": "npc",
+                }
+            if name == "GET":
+                return {"data": {"_id": "G" * 16, "name": "Anna", "type": "npc", "items": stored.get("items", [])}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="npc.json",
+            document={
+                "documentName": "Actor",
+                "data": {
+                    "_id": "G" * 16,
+                    "name": "Anna",
+                    "type": "npc",
+                    "items": [
+                        {"_id": "H" * 16, "name": "Pierwsza", "type": "weapon"},
+                        {"_id": "I" * 16, "name": "Druga", "type": "weapon"},
+                    ],
+                },
+            },
+        )
+        session = ScriptedSession(handler)
+        partial = run(
+            prep.apply_in_session(
+                session, [job], allow_gm=False, fail_after="update", poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["steps"], ["update"])
+        self.assertNotIn("GET", [name for name, _arg in session.calls])
+        ok = run(
+            prep.apply_in_session(
+                session, [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(len(stored["items"]), 2)
+
+    def test_typo_field_is_incomplete_mismatch(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "npc"}
+            if name == "GET":
+                return {"data": {"_id": arg["id"], "name": "Anna", "type": "npc", "system": {}}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="typo.json",
+            document={
+                "documentName": "Actor",
+                "data": {"_id": "J" * 16, "name": "Anna", "type": "npc", "system": {"proficency": 10}},
+            },
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["reason"], "mismatches")
+        self.assertTrue(any(item["path"] == "data.system.proficency" for item in result["mismatches"]))
+
+    def test_html_normalization_stays_ok(self):
+        def handler(name, arg, calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "npc"}
+            if name == "GET":
+                return {"data": {"_id": "K" * 16, "name": "Anna", "type": "npc", "system": {"notes": "<p class=\"x\">Ala</p>"}}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="html.json",
+            document={"documentName": "Actor", "data": {"_id": "K" * 16, "name": "Anna", "type": "npc", "system": {"notes": "<p>Ala</p>"}}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["mismatches"], [])
+        self.assertTrue(any(item.startswith("htmlNormalized:") for item in result["warnings"]))
+
+    def test_agent_calls_method_only_when_attack_is_missing(self):
+        state = {"ready": False, "count": 0, "ids": []}
+        calls = []
+
+        def handler(name, arg, _calls):
+            calls.append(name)
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "agent"}
+            if name == "AGENT_STATE":
+                return dict(state)
+            if name == "CALL_UNARMED":
+                state.update({"ready": True, "count": 1, "ids": ["L" * 16]})
+                return {"ok": True}
+            if name == "GET":
+                return {"data": {"_id": "M" * 16, "name": "Agent", "type": "agent"}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="agent.json",
+            document={"documentName": "Actor", "data": {"_id": "M" * 16, "name": "Agent", "type": "agent"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(calls.count("CALL_UNARMED"), 1)
+
+    def test_vehicle_does_not_call_method_when_frame_exists_and_cleans_world_item(self):
+        calls = []
+
+        def handler(name, arg, _calls):
+            calls.append(name)
+            if name == "OTHER_USERS":
+                return []
+            if name == "WORLD_FRAMES":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "vehicle"}
+            if name == "VEHICLE_STATE":
+                return {"ready": True, "count": 1, "ids": ["N" * 16], "anyNamed": 1, "actorFlag": True}
+            if name == "DELETE_FRAMES":
+                self.assertEqual(arg, [])
+                return ["P" * 16]
+            if name == "GET":
+                return {"data": {"_id": "O" * 16, "name": "Auto", "type": "vehicle"}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="veh.json",
+            document={"documentName": "Actor", "data": {"_id": "O" * 16, "name": "Auto", "type": "vehicle"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["cleanedWorldItems"], ["P" * 16])
+        self.assertNotIn("CALL_VEHICLE", calls)
+
+    def test_vehicle_calls_method_only_without_a_frame(self):
+        calls = []
+        state = {"ready": False, "count": 0, "ids": [], "anyNamed": 0, "actorFlag": False}
+
+        def handler(name, arg, _calls):
+            calls.append(name)
+            if name == "OTHER_USERS":
+                return []
+            if name == "WORLD_FRAMES":
+                return ["Q" * 16]
+            if name == "VALIDATE":
+                return {"errors": [], "exists": True, "existingType": "vehicle"}
+            if name == "UPSERT":
+                return {"action": "updated", "steps": ["update"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "vehicle"}
+            if name == "VEHICLE_STATE":
+                return dict(state)
+            if name == "CALL_VEHICLE":
+                state.update({"ready": True, "count": 1, "ids": ["R" * 16], "anyNamed": 1, "actorFlag": True})
+                return {"ok": True}
+            if name == "DELETE_FRAMES":
+                self.assertEqual(arg, ["Q" * 16])
+                return []
+            if name == "GET":
+                return {"data": {"_id": "S" * 16, "name": "Auto", "type": "vehicle"}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="veh.json",
+            document={"documentName": "Actor", "data": {"_id": "S" * 16, "name": "Auto", "type": "vehicle"}},
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(calls.count("CALL_VEHICLE"), 1)
+        self.assertEqual(result["cleanedWorldItems"], [])
+
+    def test_duplicate_system_item_is_incomplete(self):
+        def handler(name, arg, _calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": True, "existingType": "agent"}
+            if name == "UPSERT":
+                return {"action": "updated", "steps": ["update"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "agent"}
+            if name == "AGENT_STATE":
+                return {"ready": False, "count": 2, "ids": ["T" * 16, "U" * 16]}
+            if name == "GET":
+                return {"data": {"_id": "V" * 16, "name": "Agent", "type": "agent"}}
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="agent.json",
+            document={"documentName": "Actor", "data": {"_id": "V" * 16, "name": "Agent", "type": "agent"}},
+        )
+        session = ScriptedSession(handler)
+        result = run(
+            prep.apply_in_session(
+                session, [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("duplicateSystemItem", result["reason"])
+        self.assertIn("T" * 16, result["reason"])
+        self.assertNotIn("CALL_UNARMED", [name for name, _arg in session.calls])
+
+    def test_embedded_id_lost_on_create_is_incomplete_without_second_create(self):
+        def handler(name, arg, _calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            if name == "UPSERT":
+                return {"action": "created", "steps": ["create"], "id": arg["data"]["_id"], "uuid": "Actor." + arg["data"]["_id"], "type": "npc"}
+            if name == "GET":
+                return {
+                    "data": {
+                        "_id": "W" * 16,
+                        "name": "Anna",
+                        "type": "npc",
+                        "items": [{"_id": "Y" * 16, "name": "Broń", "type": "weapon"}],
+                    }
+                }
+            raise AssertionError(name)
+
+        job = prep.ApplyJob(
+            file="npc.json",
+            document={
+                "documentName": "Actor",
+                "data": {
+                    "_id": "W" * 16,
+                    "name": "Anna",
+                    "type": "npc",
+                    "items": [{"_id": "X" * 16, "name": "Broń", "type": "weapon"}],
+                },
+            },
+        )
+        result = run(
+            prep.apply_in_session(
+                ScriptedSession(handler), [job], allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )[0]
+        self.assertEqual(result["steps"], ["create"])
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["mismatches"][0]["path"], "data.items[0]")
+
+    def test_prepare_writes_ids_before_any_session_and_skips_bad_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "good.json"
+            bad = root / "bad.json"
+            good.write_text(
+                json.dumps({"documentName": "Actor", "data": {"name": "Anna", "type": "npc"}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            bad.write_text(
+                json.dumps(
+                    {
+                        "documentName": "Actor",
+                        "data": {
+                            "name": "Zły",
+                            "type": "agent",
+                            "items": [{"name": "Unarmed Attack", "type": "weapon"}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before_bad = bad.read_bytes()
+            prepared = prep.prepare_apply_paths([good, bad], assets_dir=root / "assets")
+            saved = json.loads(good.read_text(encoding="utf-8"))
+            self.assertTrue(logic.is_valid_id(saved["data"]["_id"]))
+            self.assertEqual(bad.read_bytes(), before_bad)
+            self.assertIsNotNone(prepared[0].document)
+            self.assertIsNone(prepared[1].document)
+            self.assertEqual(prepared[1].early["status"], "error")
+            self.assertIn("Unarmed Attack", prepared[1].early["reason"])
+
+    def test_prepare_writes_scene_size_and_level_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            png = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+            (assets / "scena.png").write_bytes(png + (1712).to_bytes(4, "big") + (1760).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00")
+            path = root / "scena.json"
+            doc = {
+                "documentName": "Scene",
+                "data": {"name": "Przykładowa scena", "levels": [{"name": "Tło", "background": {"src": "prep/scena.png"}}]},
+            }
+            path.write_text(json.dumps(doc, ensure_ascii=False) + "\n", encoding="utf-8")
+            prepared = prep.prepare_apply_paths([path], assets_dir=assets)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(prepared[0].document, saved)
+        self.assertEqual((saved["data"]["width"], saved["data"]["height"]), (1712, 1760))
+        self.assertEqual(saved["data"]["levels"][0]["_id"], logic.DEFAULT_LEVEL_ID)
+        self.assertTrue(logic.is_valid_id(saved["data"]["_id"]))
+
+    def test_check_reports_browser_errors_without_writing(self):
+        def handler(name, arg, _calls):
+            if name == "VALIDATE":
+                self.assertTrue(logic.is_valid_id(arg["data"]["_id"]))
+                return {
+                    "errors": ['Actor: nieznany typ npcc. Dostępne: npc, agent'],
+                    "exists": False,
+                    "existingType": None,
+                }
+            raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text(
+                json.dumps({"documentName": "Actor", "data": {"name": "Z", "type": "npcc"}}) + "\n",
+                encoding="utf-8",
+            )
+            before = path.read_bytes()
+            results = run(prep.check_in_session(ScriptedSession(handler), [path], assets_dir=Path(tmp) / "assets"))
+            self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("npcc", results[0]["errors"][0])
+        self.assertIn("npc, agent", results[0]["errors"][0])
+        self.assertEqual(results[0]["missingIds"], ["data"])
+        self.assertIsNone(results[0]["willBe"])
+
+    def test_check_ok_with_missing_ids_keeps_checksum_and_will_create(self):
+        def handler(name, arg, _calls):
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "npc.json"
+            doc = {"documentName": "Actor", "data": {"name": "Anna", "type": "npc", "system": {"notes": "<p>A</p>"}}}
+            path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            before = path.read_bytes()
+            results = run(prep.check_in_session(ScriptedSession(handler), [path], assets_dir=Path(tmp)))
+            self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(results[0]["missingIds"], ["data"])
+        self.assertEqual(results[0]["willBe"], "created")
+
+
+class GenerateTests(unittest.TestCase):
+    def test_retries_then_writes_without_touching_existing_file(self):
+        posts = {"n": 0}
+
+        def post(body, url, api_key):
+            posts["n"] += 1
+            self.assertEqual(body["temperature"], 0.4)
+            self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(api_key, "sekret")
+            if posts["n"] == 1:
+                return '{"documentName": "Actor", "data": {"name": "Anna", "type": "npc", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}'
+            return '{"documentName": "Actor", "folder": "NPC", "data": {"name": "Anna", "type": "npc", "system": {"notes": "<p>Noc.</p>"}}}'
+
+        def handler(name, arg, _calls):
+            if name == "SCHEMA":
+                return {"data": {"name": "_", "type": "npc", "system": {"notes": ""}}}
+            if name == "VALIDATE":
+                return {"errors": [], "exists": False, "existingType": None}
+            raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "content" / "actors" / "anna.json"
+            taken = Path(tmp) / "zajete.json"
+            taken.write_text("{}", encoding="utf-8")
+            settings = prep.Settings(
+                url="http://127.0.0.1:30000",
+                user="Prep",
+                password="x",
+                llm_url="http://127.0.0.1:6969/v1",
+                llm_model="gemma4",
+                llm_api_key="sekret",
+            )
+            code = run(
+                prep.run_generate(
+                    ScriptedSession(handler),
+                    settings,
+                    document_name="Actor",
+                    type_name="npc",
+                    name="Anna",
+                    brief="nocna strażniczka",
+                    out=taken,
+                    overwrite=False,
+                    post_chat=post,
+                    assets_dir=Path(tmp) / "assets",
+                    artifacts_dir=Path(tmp) / "artifacts",
+                )
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(posts["n"], 0)
+            self.assertEqual(taken.read_text(encoding="utf-8"), "{}")
+            code = run(
+                prep.run_generate(
+                    ScriptedSession(handler),
+                    settings,
+                    document_name="Actor",
+                    type_name="npc",
+                    name="Anna",
+                    brief="nocna strażniczka",
+                    out=out,
+                    overwrite=False,
+                    post_chat=post,
+                    assets_dir=Path(tmp) / "assets",
+                    artifacts_dir=Path(tmp) / "artifacts",
+                )
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(posts["n"], 2)
+            saved = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(saved["data"]["name"], "Anna")
+            self.assertNotIn("items", saved["data"])
+
+    def test_three_failures_land_in_artifacts(self):
+        def post(body, url, api_key):
+            return "to nie jest json"
+
+        def handler(name, arg, _calls):
+            if name == "SCHEMA":
+                return {"data": {"name": "_"}}
+            raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.json"
+            artifacts = Path(tmp) / "artifacts"
+            settings = prep.Settings(
+                url="http://127.0.0.1:9",
+                user="Prep",
+                password="",
+                llm_url="http://127.0.0.1:6969/v1",
+                llm_model="gemma4",
+                llm_api_key=None,
+            )
+            code = run(
+                prep.run_generate(
+                    ScriptedSession(handler),
+                    settings,
+                    document_name="Actor",
+                    type_name="npc",
+                    name="Anna",
+                    brief="opis",
+                    out=out,
+                    overwrite=False,
+                    post_chat=post,
+                    assets_dir=Path(tmp) / "assets",
+                    artifacts_dir=artifacts,
+                )
+            )
+            self.assertEqual(code, 1)
+            self.assertFalse(out.exists())
+            saved = list(artifacts.glob("*generate*"))
+            self.assertEqual(len(saved), 1)
+            self.assertIn("to nie jest json", saved[0].read_text(encoding="utf-8"))
+
+
+class PublishTests(unittest.TestCase):
+    def test_publish_uploads_then_skips_the_same_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            src = assets / "handouty" / "list.png"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"obraz")
+            index = root / "asset-index.json"
+            remote: set[str] = set()
+            uploads: list[str] = []
+
+            def handler(name, arg, _calls):
+                if name == "LIST_REMOTE":
+                    self.assertEqual(arg["dirs"], ["prep/handouty"])
+                    return {"files": [f"https://host/{path}" for path in sorted(remote)]}
+                if name == "UPLOAD_ASSET":
+                    self.assertEqual(arg["target"], "prep/handouty")
+                    self.assertEqual(arg["name"], "list.png")
+                    uploads.append(arg["path"])
+                    remote.add(arg["path"])
+                    return {"path": "https://host/" + arg["path"]}
+                raise AssertionError(name)
+
+            session = ScriptedSession(handler)
+            first = run(prep.publish_assets(session, assets, index))
+            second = run(prep.publish_assets(session, assets, index))
+        self.assertEqual(first, ["prep/handouty/list.png"])
+        self.assertEqual(second, [])
+        self.assertEqual(uploads, ["prep/handouty/list.png"])
+
+    def test_publish_stops_when_the_server_rejects_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "a.png").write_bytes(b"x")
+            session = ScriptedSession(lambda name, _arg, _calls: {"error": "za duży"} if name == "UPLOAD_ASSET" else {"files": []})
+            with self.assertRaises(logic.EnvError) as caught:
+                run(prep.publish_assets(session, assets, root / "asset-index.json"))
+        self.assertIn("prep/a.png", str(caught.exception))
+        self.assertIn("za duży", str(caught.exception))
+
+
+class CliTests(unittest.TestCase):
+    def test_help_lists_commands(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "prep.py"), "--help"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name in ("doctor", "schema", "list", "get", "check", "apply", "smoke", "generate"):
+            self.assertIn(name, proc.stdout)
+
+    def test_generate_refuses_existing_out_before_starting_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "zajete.json"
+            out.write_text("{}", encoding="utf-8")
+            env = os.environ.copy()
+            env.update({"FOUNDRY_URL": "http://127.0.0.1:9", "LLM_URL": "http://127.0.0.1:9/v1", "LLM_MODEL": "m"})
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "prep.py"), "generate", "Actor", "npc", "--name", "A", "--brief", "b", "--out", str(out)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(out.read_text(encoding="utf-8"), "{}")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("Plik już istnieje", proc.stderr)
+        self.assertNotIn("Foundry nie odpowiada", proc.stderr)
+
+    def test_unexpected_error_exits_with_code_2(self):
+        async def boom(_argv=None):
+            raise RuntimeError("strona padła")
+
+        original = prep.async_main
+        prep.async_main = boom
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                code = prep.main([])
+        finally:
+            prep.async_main = original
+        self.assertEqual(code, 2)
+        self.assertIn("Nieoczekiwany błąd: RuntimeError: strona padła", stderr.getvalue())
+
+    def test_doctor_when_foundry_is_down(self):
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("playwright nie jest zainstalowany")
+        env = os.environ.copy()
+        env["FOUNDRY_URL"] = "http://127.0.0.1:39991"
+        env["FOUNDRY_USER"] = "Prep"
+        env["FOUNDRY_PASSWORD"] = "zle"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "prep.py"), "doctor"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=90,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("Foundry nie odpowiada pod", proc.stderr)
+
+
+class SmokeFlowTests(unittest.TestCase):
+    def test_smoke_passes_on_a_scripted_world(self):
+        world = FoundryStandIn()
+
+        def handler(name, arg, _calls):
+            return world.dispatch(name, arg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = prep.Settings(
+                url="http://127.0.0.1:30000",
+                user="Prep",
+                password="x",
+                llm_url=None,
+                llm_model=None,
+                llm_api_key=None,
+            )
+            report = run(
+                prep.smoke_in_session(
+                    ScriptedSession(handler),
+                    settings,
+                    keep=False,
+                    allow_gm=False,
+                    png_path=ROOT / "examples" / "assets" / "smoke.png",
+                    work_dir=root / "work",
+                    settle_seconds=0,
+                    poll_timeout=0,
+                    poll_interval=0,
+                )
+            )
+        self.assertTrue(report["ok"], json.dumps(report, ensure_ascii=False, indent=2))
+        self.assertTrue(all(row["status"] != "FAIL" for row in report["results"]))
+        self.assertEqual(world.docs["Actor"], {})
+        self.assertEqual(world.docs["Item"], {})
+        self.assertEqual(world.docs["JournalEntry"], {})
+        self.assertEqual(world.docs["Scene"], {})
+        self.assertFalse(any(folder["name"] == prep.SMOKE_FOLDER for folder in world.folders))
+        scene_row = next(row for row in report["results"] if row["title"] == "scene")
+        self.assertEqual(scene_row["status"], "PASS")
+
+    def test_smoke_fails_when_create_drops_embedded_ids(self):
+        world = FoundryStandIn(drop_embedded_ids=True)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            settings = prep.Settings(
+                url="http://127.0.0.1:30000",
+                user="Prep",
+                password="x",
+                llm_url=None,
+                llm_model=None,
+                llm_api_key=None,
+            )
+            report = run(
+                prep.smoke_in_session(
+                    ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg)),
+                    settings,
+                    keep=False,
+                    allow_gm=False,
+                    png_path=ROOT / "examples" / "assets" / "smoke.png",
+                    work_dir=root / "work",
+                    settle_seconds=0,
+                    poll_timeout=0,
+                    poll_interval=0,
+                )
+            )
+        self.assertFalse(report["ok"])
+        npc_row = next(row for row in report["results"] if row["n"] == 3)
+        self.assertEqual(npc_row["status"], "FAIL")
+
+    def test_smoke_reports_missing_document_instead_of_aborting(self):
+        world = FoundryStandIn()
+        real_upsert = world.js_upsert
+
+        def upsert(arg):
+            if arg["data"].get("name") == "Smoke Tome":
+                return {"error": "odmowa", "stepsDone": []}
+            return real_upsert(arg)
+
+        world.js_upsert = upsert
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            settings = prep.Settings(
+                url="http://127.0.0.1:30000",
+                user="Prep",
+                password="x",
+                llm_url=None,
+                llm_model=None,
+                llm_api_key=None,
+            )
+            report = run(
+                prep.smoke_in_session(
+                    ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg)),
+                    settings,
+                    keep=False,
+                    allow_gm=False,
+                    png_path=ROOT / "examples" / "assets" / "smoke.png",
+                    work_dir=root / "work",
+                    settle_seconds=0,
+                    poll_timeout=0,
+                    poll_interval=0,
+                )
+            )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["results"][-1]["title"], "przerwane")
+        self.assertEqual(world.docs["Actor"], {})
+
+
+class FoundryStandIn:
+    """Mały świat na potrzeby smoke: hooki, keepId i sprzątanie ram."""
+
+    def __init__(self, drop_embedded_ids=False):
+        self.docs = {"Actor": {}, "Item": {}, "JournalEntry": {}, "Scene": {}}
+        self.folders = []
+        self.users = []
+        self.drop_embedded_ids = drop_embedded_ids
+
+    def dispatch(self, name, arg):
+        method = getattr(self, "js_" + name.lower())
+        return method(arg)
+
+    def js_list_remote(self, _arg):
+        return {"files": []}
+
+    def js_upload_asset(self, arg):
+        return {"path": arg["path"]}
+
+    def js_other_users(self, _arg):
+        return list(self.users)
+
+    def js_validate(self, arg):
+        types = {
+            "Actor": ["npc", "agent", "unnatural", "vehicle"],
+            "Item": ["weapon", "armor", "gear", "tome", "ritual", "motivation", "bond", "profession"],
+            "JournalEntryPage": ["text", "image"],
+        }
+        document_name = arg["documentName"]
+        data = arg["data"]
+        errors = []
+        known = types.get(document_name)
+        if known and data.get("type") and data["type"] not in known:
+            errors.append(f"{document_name}: nieznany typ {data['type']}. Dostępne: {', '.join(known)}")
+        value = (((data.get("system") or {}).get("statistics") or {}).get("str") or {}).get("value")
+        if isinstance(value, str):
+            errors.append("Actor: statistics.str.value musi być liczbą")
+        embedded_key = {"Actor": "items", "JournalEntry": "pages", "Scene": "levels"}.get(document_name)
+        embedded_name = {"Actor": "Item", "JournalEntry": "JournalEntryPage", "Scene": "Level"}.get(document_name)
+        for entry in data.get(embedded_key) or []:
+            embedded_types = types.get(embedded_name, [])
+            if entry.get("type") and embedded_types and entry["type"] not in embedded_types:
+                errors.append(
+                    f"{embedded_name} {entry.get('name')}: nieznany typ {entry['type']}. Dostępne: {', '.join(embedded_types)}"
+                )
+        existing = self.docs[document_name].get(data.get("_id"))
+        return {"errors": errors, "exists": existing is not None, "existingType": (existing or {}).get("type")}
+
+    def js_upsert(self, arg):
+        document_name = arg["documentName"]
+        data = json.loads(json.dumps(arg["data"]))
+        fail_after = arg.get("failAfter")
+        embedded_key = {"Actor": "items", "JournalEntry": "pages", "Scene": "levels"}.get(document_name)
+        embedded = []
+        if embedded_key:
+            embedded = data.pop(embedded_key, []) or []
+        for name, coll in self.docs.items():
+            if name != document_name and data["_id"] in coll:
+                return {"error": f"{data['_id']} istnieje jako {name}, plik mówi {document_name}", "stepsDone": []}
+        folder = arg.get("folder")
+        if folder:
+            if not any(item["name"] == folder and item["type"] == document_name for item in self.folders):
+                self.folders.append({"name": folder, "type": document_name, "id": logic.new_id()})
+        coll = self.docs[document_name]
+        if data["_id"] not in coll:
+            stored = data
+            if embedded_key:
+                if self.drop_embedded_ids:
+                    embedded = [{**entry, "_id": logic.new_id()} for entry in embedded]
+                stored[embedded_key] = embedded
+            self._hooks(document_name, stored)
+            coll[stored["_id"]] = stored
+            return {
+                "action": "created",
+                "steps": ["create"],
+                "id": stored["_id"],
+                "uuid": f"{document_name}.{stored['_id']}",
+                "type": stored.get("type"),
+            }
+        doc = coll[data["_id"]]
+        if data.get("type") and doc.get("type") != data["type"]:
+            return {
+                "error": f"{data['_id']} istnieje jako {doc.get('type')}, plik mówi {data['type']}",
+                "stepsDone": [],
+            }
+        for key, value in data.items():
+            if key == "_id":
+                continue
+            doc[key] = value
+        steps = ["update"]
+        if fail_after == "update":
+            return {
+                "error": "debug-fail-after update",
+                "stepsDone": steps,
+                "id": doc["_id"],
+                "uuid": f"{document_name}.{doc['_id']}",
+                "type": doc.get("type"),
+            }
+        if embedded_key and embedded:
+            have = {item["_id"]: item for item in doc.get(embedded_key, [])}
+            created = [entry for entry in embedded if entry["_id"] not in have]
+            updated = [entry for entry in embedded if entry["_id"] in have]
+            if created:
+                for entry in created:
+                    self._hook_item(entry)
+                    doc.setdefault(embedded_key, []).append(entry)
+                steps.append("createEmbedded")
+            if updated:
+                for entry in updated:
+                    target = have[entry["_id"]]
+                    target.update(entry)
+                steps.append("updateEmbedded")
+        return {
+            "action": "updated",
+            "steps": steps,
+            "id": doc["_id"],
+            "uuid": f"{document_name}.{doc['_id']}",
+            "type": doc.get("type"),
+        }
+
+    def js_get(self, arg):
+        doc = self.docs[arg["documentName"]].get(arg["id"])
+        if not doc:
+            return {"error": "Nie znaleziono dokumentu"}
+        return {"data": json.loads(json.dumps(doc))}
+
+    def js_agent_state(self, doc_id):
+        doc = self.docs["Actor"].get(doc_id) or {}
+        items = [
+            item
+            for item in doc.get("items") or []
+            if item.get("name") == "Unarmed Attack"
+            or ((item.get("flags") or {}).get("deltagreen") or {}).get("SystemName") == "unarmed-attack"
+        ]
+        flagged = [
+            item
+            for item in items
+            if ((item.get("flags") or {}).get("deltagreen") or {}).get("SystemName") == "unarmed-attack"
+        ]
+        return {
+            "ready": len(items) == 1 and len(flagged) == 1,
+            "count": len(items),
+            "ids": [item["_id"] for item in items],
+        }
+
+    def js_vehicle_state(self, doc_id):
+        doc = self.docs["Actor"].get(doc_id) or {}
+        named = [item for item in doc.get("items") or [] if item.get("name") == "Vehicle Frame"]
+        frames = [
+            item
+            for item in named
+            if ((item.get("flags") or {}).get("deltagreen") or {}).get("AutoAdded") is True
+        ]
+        flag = ((doc.get("flags") or {}).get("deltagreen") or {}).get("DefaultVehicleArmorAdded") is True
+        return {
+            "ready": len(frames) == 1 and flag,
+            "count": len(frames),
+            "ids": [item["_id"] for item in frames],
+            "anyNamed": len(named),
+            "actorFlag": flag,
+        }
+
+    def js_world_frames(self, _arg):
+        return [
+            item["_id"]
+            for item in self.docs["Item"].values()
+            if item.get("name") == "Vehicle Frame" and item.get("type") == "armor"
+        ]
+
+    def js_call_unarmed(self, doc_id):
+        doc = self.docs["Actor"][doc_id]
+        if any(item.get("name") == "Unarmed Attack" for item in doc.get("items") or []):
+            return {"ok": True}
+        doc.setdefault("items", []).append(
+            {
+                "_id": logic.new_id(),
+                "name": "Unarmed Attack",
+                "type": "weapon",
+                "flags": {"deltagreen": {"SystemName": "unarmed-attack", "AutoAdded": True}},
+            }
+        )
+        return {"ok": True}
+
+    def js_call_vehicle(self, doc_id):
+        doc = self.docs["Actor"][doc_id]
+        if any(item.get("name") == "Vehicle Frame" for item in doc.get("items") or []):
+            return {"ok": False, "skipped": True}
+        self._add_vehicle_frame(doc)
+        return {"ok": True}
+
+    def js_delete_frames(self, keep_ids):
+        keep = set(keep_ids or [])
+        removed = []
+        for doc_id, item in list(self.docs["Item"].items()):
+            if item.get("name") == "Vehicle Frame" and item.get("type") == "armor" and doc_id not in keep:
+                removed.append(doc_id)
+                del self.docs["Item"][doc_id]
+        return removed
+
+    def js_delete_created(self, arg):
+        deleted = []
+        for entry in arg["documents"]:
+            coll = self.docs[entry["documentName"]]
+            if entry["id"] in coll:
+                del coll[entry["id"]]
+                deleted.append(entry["id"])
+        removed_folders = []
+        folder_name = arg.get("folderName")
+        if folder_name:
+            kept = []
+            for folder in self.folders:
+                if folder["name"] != folder_name:
+                    kept.append(folder)
+                    continue
+                contents = [
+                    doc
+                    for doc in self.docs[folder["type"]].values()
+                    if doc.get("folder") == folder["id"] or doc.get("folderName") == folder_name
+                ]
+                if contents:
+                    kept.append(folder)
+                else:
+                    removed_folders.append(folder["id"])
+            self.folders = kept
+        return {"deleted": deleted, "removedFolders": removed_folders}
+
+    def _hooks(self, document_name, stored):
+        if document_name == "Actor" and stored.get("type") == "agent":
+            stored["prototypeToken"] = {"actorLink": True, "disposition": 1}
+            stored.setdefault("items", []).append(
+                {
+                    "_id": logic.new_id(),
+                    "name": "Unarmed Attack",
+                    "type": "weapon",
+                    "flags": {"deltagreen": {"SystemName": "unarmed-attack"}},
+                }
+            )
+        if document_name == "Actor" and stored.get("type") == "vehicle":
+            self._add_vehicle_frame(stored)
+        if document_name == "Scene" and stored.get("levels"):
+            stored.setdefault("initialLevel", stored["levels"][0]["_id"])
+            stored.setdefault("thumb", stored["levels"][0]["background"]["src"])
+        if document_name == "Item" and stored.get("type") == "tome" and "img" not in stored:
+            stored["img"] = "systems/deltagreen/assets/icons/book-cover.svg"
+        if document_name == "Actor":
+            for item in stored.get("items") or []:
+                if item.get("name") != "Unarmed Attack":
+                    self._hook_item(item)
+
+    def _hook_item(self, item):
+        if item.get("type") == "weapon" and "img" not in item:
+            item["img"] = "systems/deltagreen/assets/icons/swap-bag-black-bg.svg"
+
+    def _add_vehicle_frame(self, stored):
+        stored.setdefault("items", []).append(
+            {
+                "_id": logic.new_id(),
+                "name": "Vehicle Frame",
+                "type": "armor",
+                "flags": {"deltagreen": {"AutoAdded": True}},
+            }
+        )
+        stored.setdefault("flags", {}).setdefault("deltagreen", {})["DefaultVehicleArmorAdded"] = True
+        world_id = logic.new_id()
+        self.docs["Item"][world_id] = {"_id": world_id, "name": "Vehicle Frame", "type": "armor"}
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,129 @@
+# Foundry prep tool
+There are many bad use-cases for AI in RPGs. This, I hope, is an example of a good usage. After you've done all the hard preparation, let AI do the legwork and upload it to your Foundry.
+
+The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks. The hooks add the unarmed attack and the item icons.
+
+The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
+
+The tool is tested with Foundry 14 and the Delta Green system 2.0.1.
+
+It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep server alive all the time and it runs only when told to. However use it at your own risk, I take no responsibility if The Forge cancels your subscription.
+
+## First-time setup
+
+1. In Foundry, log in as the GM.
+2. Open Configuration → Users.
+3. Create a user with the name `Prep`.
+4. Set the role to Assistant GM.
+5. Set a password for `Prep`.
+6. Use `Prep` only for the tool. If `Prep` is already logged in, the tool cannot log in.
+
+```bash
+uv sync
+uv run playwright install chromium
+cp .env.example .env
+```
+On a computer with one user account, you can skip the permission command. The tool does not check file permissions.
+On macOS or Linux you can limit access to the password file:
+
+```bash
+chmod 600 .env
+```
+
+On Windows, in PowerShell, you can do the same:
+
+```powershell
+icacls .env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
+```
+
+
+7. In `.env`, set `FOUNDRY_PASSWORD` to the `Prep` password.
+8. Set `FOUNDRY_URL` to the world address. Use address of Foundry running locally (e.g.`http://127.0.0.1:30000`). You can also use an `https://` address on the internet if you're not hosting Foundry on your own machine.
+9. Do not commit `.env` to Git or share it with others.
+
+```bash
+uv run prep doctor
+```
+
+Setup is complete when `doctor` prints `"ok": true` and exits with code 0. If it does not, the server is off, Launch World is not done, the password is wrong, or `Prep` is already logged in.
+
+## Each document
+
+The example files are `examples/npc.json`, `examples/tome.json`, `examples/handout.json`, and `examples/scene.json`.
+
+Put your files in `content/`. Git ignores this directory, apart from dummy files so that you have the structure ready.
+
+- Actors: `content/actors/`
+- World items: `content/items/`
+- Handouts: `content/journal/`
+- Scenes: `content/scenes/`
+
+A scene file holds only the background. Put one level in `levels`. `apply` reads the image and writes `width` and `height`. The example scene sets `grid.type` to 0, `tokenVision` to false, `fog.mode` to 0, and `ownership.default` to 2. The Foundry default values are for a battle map. With those values, players see a black screen. Do not put walls, lights, or tokens in the file. Make those objects in Foundry. `check` rejects them.
+
+Put images in `content/assets/`. `apply` uploads the images to the `prep/` folder in the world data. In JSON, start the path with `prep/`. The file `content/assets/handouts/list.jpg` is `"src": "prep/handouts/list.jpg"`. If that file is already on the server and the local file is not changed, `apply` does not upload it again.
+
+```bash
+uv run prep check content/actors/night-guard.json
+uv run prep apply content/actors/night-guard.json
+uv run prep get content/actors/night-guard.json
+```
+
+`check` does not change the file. `check` does not change the world. If `_id` is missing, `apply` adds `_id` and writes it in the file. Do not change that `_id`. The next `apply` updates the same document.
+
+`apply` prints one JSON line for each file. The exit code is 0 when every line has `"status": "ok"`.
+
+| `status` | What to do |
+|---|---|
+| `ok` | The document is in the world. |
+| `partial` | Run `apply` on the same file again. |
+| `incomplete` | The document is in the world. Correct the fields in `mismatches`. For `missingSystemItem` or `duplicateSystemItem`, stop and tell the GM. |
+| `error` | Nothing was written. Correct the file. Use the message in the output. |
+
+If a player is logged in to the world, `apply` stops. If another GM is logged in, run:
+
+```bash
+uv run prep apply <file> --allow-gm
+```
+
+The file sets only the fields that are in the file. Other fields stay as they are. This includes edits made in Foundry. If you delete a key from the file, the tool does not clear that field. To clear a field, set it to `""`, `0`, or `false`. The tool has no delete command.
+
+Do not put "Unarmed Attack" or "Vehicle Frame" in `items`. The system adds these items. Do not set `img` on a world item. The system selects the icon. Write `notes`, `description`, `handlerNotes`, and journal page text as HTML (`<p>…</p>`).
+
+## Commands
+
+`list` accepts `--folder`. `check` and `apply` accept file paths. To pass a directory, use a shell glob.
+
+```bash
+uv run prep doctor
+uv run prep list Item
+uv run prep list Item --folder "Melee weapons"
+uv run prep list Actor --type npc
+uv run prep schema Actor npc
+uv run prep get content/items/melee/knife.json
+uv run prep get Item.OsW9m877sce0LdsO
+uv run prep check content/items/firearms/*.json
+uv run prep apply content/items/firearms/*.json
+uv run prep apply content/actors/night-guard.json --allow-gm
+uv run prep smoke
+uv run prep smoke --keep --allow-gm
+uv run prep generate Actor npc --name "Night Guard" --brief "night guard" --out content/actors/night-guard.json
+```
+
+| Command | Action |
+|---|---|
+| `doctor` | Checks that the world is on, that `Prep` can log in, and reports the Foundry version and the system version. |
+| `list <Actor\|Item\|JournalEntry\|Scene>` | Prints `_id`, name, type, and folder. Use `--folder NAME` or `--type TYPE` to limit the list. |
+| `schema <Actor\|Item\|JournalEntryPage\|Scene\|Level> <type>` | Prints the fields you can set. Example: `schema Item weapon`. Scenes and levels have one type: `base`. |
+| `get <file.json\|UUID>` | Prints the document from the world. A UUID has the form `Item.16CHARACTERCODE`. |
+| `check <file>...` | Checks the files. `check` does not write. |
+| `apply <file>...` | Writes the files. Use `--allow-gm` when another GM is logged in. |
+| `smoke` | Runs the full chain on the live world, then deletes the documents that this run created. `--keep` leaves those documents. `--allow-gm` works as it does for `apply`. |
+| `generate <Actor\|Item\|JournalEntry> <type>` | A local model writes one file. You must set `--name`, `--brief`, and `--out`. `--overwrite` replaces an existing file. `generate` does not write to the world. In `.env`, set `LLM_URL` and `LLM_MODEL`. `LLM_API_KEY` is optional. |
+
+`apply --debug-fail-after update` stops the write in the middle. You can also use `createEmbedded` or `updateEmbedded`. Use this flag only to test the `partial` status. Do not use it for normal work.
+
+To run the tests with no live world:
+
+```bash
+uv run -m unittest discover -s tests
+```

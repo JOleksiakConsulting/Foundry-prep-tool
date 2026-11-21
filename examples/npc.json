@@ -1,0 +1,38 @@
+{
+  "documentName": "Actor",
+  "folder": "Przykłady",
+  "data": {
+    "_id": "NpcExample000001",
+    "name": "Przykładowa postać",
+    "type": "npc",
+    "system": {
+      "statistics": {
+        "str": { "value": 10 },
+        "con": { "value": 10 },
+        "dex": { "value": 10 },
+        "int": { "value": 10 },
+        "pow": { "value": 10 },
+        "cha": { "value": 10 }
+      },
+      "skills": {
+        "alertness": { "proficiency": 40 },
+        "firearms": { "proficiency": 30 }
+      },
+      "shortDescription": "Przykładowy opis, bez treści kampanii",
+      "notes": "<p>Przykładowa notatka.</p>"
+    },
+    "items": [
+      {
+        "_id": "NpcWeapon0000001",
+        "name": "Przykładowa broń",
+        "type": "weapon",
+        "system": {
+          "skill": "firearms",
+          "damage": "1D8",
+          "range": "10M",
+          "ammo": "6"
+        }
+      }
+    ]
+  }
+}

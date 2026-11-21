@@ -1,0 +1,22 @@
+[project]
+name = "foundry-prep"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["playwright", "python-dotenv"]
+
+[project.scripts]
+prep = "prep:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["prep", "logic"]
+
+# Skrypt `prep` instaluje się tylko, gdy projekt jest paczką.
+# `tool.uv.package = false` pomija entry point i `uv run prep` przestaje działać.
+
+[tool.uv]
+# Odrzuć paczki wrzucone na indeks później niż 2 tygodnie przed rozwiązaniem.
+exclude-newer = "2 weeks"
