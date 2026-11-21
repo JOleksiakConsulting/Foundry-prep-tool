@@ -1,7 +1,8 @@
 # Foundry prep tool
+
 There are many bad use-cases for AI in RPGs. This, I hope, is an example of a good usage. After you've done all the hard preparation, let AI do the legwork and upload it to your Foundry.
 
-The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks. The hooks add the unarmed attack and the item icons.
+The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks.
 
 The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
 
@@ -9,6 +10,48 @@ The tool is tested with Foundry 14 and the Delta Green system 2.0.1.
 
 It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep server alive all the time and it runs only when told to. However use it at your own risk, I take no responsibility if The Forge cancels your subscription.
 
+<details>
+<summary><strong>Install tools before you start</strong></summary>
+
+You need [uv](https://docs.astral.sh/uv/). `uv sync` downloads Python 3.12 or newer. You do not install Python yourself. On Windows you need [Git for Windows (Git Bash)](https://git-scm.com/). On macOS and Linux you need [Git](https://git-scm.com/).
+
+The commands in this file are Bash, so on Windows run them in Git Bash.
+
+### macOS and Linux
+
+Install uv, then open a terminal (e.g. Terminal app on MacOS) in this directory:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv sync
+uv run playwright install chromium
+```
+
+On Linux, if Chromium does not start, install its system libraries. That command needs administrator rights:
+
+```bash
+uv run playwright install-deps chromium
+```
+
+### Windows
+
+1. Install [Git for Windows (Git Bash)](https://git-scm.com/download/win).
+2. Install uv. Open PowerShell and run:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+3. Close PowerShell. Open **Git Bash** in this directory, so `uv` is on `PATH`, and run:
+
+```bash
+uv sync
+uv run playwright install chromium
+```
+
+Use Git Bash for every later command in this file, including `cp .env.example .env`. The PowerShell `icacls` command in the next section is the one exception.
+
+</details>
 ## First-time setup
 
 1. In Foundry, log in as the GM.
@@ -19,10 +62,9 @@ It should also work with Forge. The Forge Terms of Service prohibits scripts tha
 6. Use `Prep` only for the tool. If `Prep` is already logged in, the tool cannot log in.
 
 ```bash
-uv sync
-uv run playwright install chromium
 cp .env.example .env
 ```
+
 On a computer with one user account, you can skip the permission command. The tool does not check file permissions.
 On macOS or Linux you can limit access to the password file:
 
@@ -36,7 +78,6 @@ On Windows, in PowerShell, you can do the same:
 icacls .env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
 ```
 
-
 7. In `.env`, set `FOUNDRY_PASSWORD` to the `Prep` password.
 8. Set `FOUNDRY_URL` to the world address. Use address of Foundry running locally (e.g.`http://127.0.0.1:30000`). You can also use an `https://` address on the internet if you're not hosting Foundry on your own machine.
 9. Do not commit `.env` to Git or share it with others.
@@ -46,6 +87,48 @@ uv run prep doctor
 ```
 
 Setup is complete when `doctor` prints `"ok": true` and exits with code 0. If it does not, the server is off, Launch World is not done, the password is wrong, or `Prep` is already logged in.
+
+## Using an AI
+
+There are two ways. They do not depend on each other. You can use one, the other, or both.
+
+### An assistant in this folder
+
+`AGENTS.md` is the procedure: one document at a time, `list`, `schema`, `check`, `apply`, then a line in `content/PROGRESS.md`. Tell the assistant to follow that file.
+
+The assistant must read and write files in this directory and run `uv run prep`. That works in Cursor with this folder open, in Claude Code, in the Claude Desktop app when this folder is attached, and in Codex in the ChatGPT desktop app or the Codex CLI when this folder is the local project.
+
+claude.ai and chatgpt.com in a browser have no access to this directory and cannot run the tool. A Chat chat in the ChatGPT desktop app has no folder either. Claude Desktop works once this folder is attached. Codex works once this folder is a local project: that view has the files and a terminal.
+
+### `prep generate`
+
+`generate` calls an OpenAI-compatible chat API. The tool posts to `{LLM_URL}/chat/completions` and sends `LLM_API_KEY` as a Bearer token when the key is set. The URL must already end in `/v1`.
+
+A local server works. Leave the key empty:
+
+```bash
+LLM_URL=http://127.0.0.1:6969/v1
+LLM_MODEL=gemma4
+LLM_API_KEY=
+```
+
+Any server that speaks this API is fine: llama.cpp, Ollama (`http://127.0.0.1:11434/v1`), LM Studio, and others. `LLM_MODEL` is the name that server expects.
+
+A remote server works the same way. For [OpenRouter](https://openrouter.ai/):
+
+```bash
+LLM_URL=https://openrouter.ai/api/v1
+LLM_MODEL=google/gemma-3-27b-it
+LLM_API_KEY=sk-or-...
+```
+
+Use the model id from the OpenRouter model list. Do not commit the key.
+
+`generate` still logs into Foundry, because it reads the field list from the running world. It writes the JSON file and stops. It does not run `apply`. Run `check` and `apply` yourself, or let an assistant do that.
+
+```bash
+uv run prep generate Actor npc --name "Night Guard" --brief "night guard at the mill" --out content/actors/night-guard.json
+```
 
 ## Each document
 
@@ -118,9 +201,10 @@ uv run prep generate Actor npc --name "Night Guard" --brief "night guard" --out 
 | `check <file>...` | Checks the files. `check` does not write. |
 | `apply <file>...` | Writes the files. Use `--allow-gm` when another GM is logged in. |
 | `smoke` | Runs the full chain on the live world, then deletes the documents that this run created. `--keep` leaves those documents. `--allow-gm` works as it does for `apply`. |
-| `generate <Actor\|Item\|JournalEntry> <type>` | A local model writes one file. You must set `--name`, `--brief`, and `--out`. `--overwrite` replaces an existing file. `generate` does not write to the world. In `.env`, set `LLM_URL` and `LLM_MODEL`. `LLM_API_KEY` is optional. |
+| `generate <Actor\|Item\|JournalEntry> <type>` | A model writes one file. You must set `--name`, `--brief`, and `--out`. `--overwrite` replaces an existing file. `generate` does not write to the world. See [Using an AI](#using-an-ai). |
 
 `apply --debug-fail-after update` stops the write in the middle. You can also use `createEmbedded` or `updateEmbedded`. Use this flag only to test the `partial` status. Do not use it for normal work.
+
 
 To run the tests with no live world:
 
