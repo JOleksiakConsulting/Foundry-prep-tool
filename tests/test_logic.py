@@ -70,7 +70,7 @@ class LocalCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("Powtórzone" in err for err in result["errors"]))
+        self.assertTrue(any("Duplicate" in err for err in result["errors"]))
 
     def test_unarmed_attack_is_an_error(self):
         doc = npc()
@@ -95,7 +95,7 @@ class LocalCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("systemow" in err.lower() for err in result["errors"]))
+        self.assertTrue(any("system item" in err.lower() for err in result["errors"]))
 
     def test_missing_asset_is_an_error(self):
         doc = npc()
@@ -326,12 +326,12 @@ class SceneTests(unittest.TestCase):
     def test_size_with_other_ratio_is_an_error(self):
         result = self.check(scene(width=4000, height=3000 + 200))
         self.assertFalse(result["ok"])
-        self.assertTrue(any("proporcje" in err for err in result["errors"]))
+        self.assertTrue(any("aspect ratio" in err for err in result["errors"]))
 
     def test_only_one_dimension_is_an_error(self):
         result = self.check(scene(width=2048))
         self.assertFalse(result["ok"])
-        self.assertTrue(any("razem" in err for err in result["errors"]))
+        self.assertTrue(any("both" in err for err in result["errors"]))
 
     def test_manual_parts_are_rejected_even_when_empty(self):
         for key in logic.SCENE_MANUAL_KEYS:
@@ -369,7 +369,7 @@ class SceneTests(unittest.TestCase):
     def test_unreadable_image_needs_explicit_size(self):
         result = self.check(scene(), image=b"nie obraz")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("wymiarów" in err for err in result["errors"]))
+        self.assertTrue(any("size" in err for err in result["errors"]))
         result = self.check(scene(width=100, height=100), image=b"nie obraz")
         self.assertTrue(result["ok"], result["errors"])
 
@@ -598,14 +598,14 @@ class GuardTests(unittest.TestCase):
     def test_players_always_block(self):
         with self.assertRaises(logic.EnvError) as caught:
             logic.guard_from_users([{"name": "Ewa", "isGM": False}], allow_gm=True)
-        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
-        self.assertIn("W trakcie sesji prep nie działa.", str(caught.exception))
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
+        self.assertIn("prep does not run during a game session.", str(caught.exception))
 
     def test_other_gm_blocks_without_flag(self):
         with self.assertRaises(logic.EnvError) as caught:
             logic.guard_from_users([{"name": "Mistrz", "isGM": True}], allow_gm=False)
-        self.assertIn("Zalogowany jest też GM: Mistrz", str(caught.exception))
-        self.assertIn("Drugi GM może równocześnie edytować świat.", str(caught.exception))
+        self.assertIn("Another GM is logged in: Mistrz", str(caught.exception))
+        self.assertIn("A second GM may be editing the world at the same time.", str(caught.exception))
 
     def test_allow_gm_returns_warning(self):
         warnings = logic.guard_from_users(

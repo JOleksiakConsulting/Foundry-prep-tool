@@ -3,7 +3,6 @@
 There are many bad use-cases for AI in RPGs. This, I hope, is an example of a good usage. After you've done all the hard preparation, let AI do the legwork and upload it to your Foundry.
 
 The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks.
-The tool's messages, error texts, and CLI help are in Polish for now. The documentation, `AGENTS.md`, and the prompts that `generate` sends to the model are in English.
 
 The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Other systems are not supported.
 

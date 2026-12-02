@@ -120,7 +120,7 @@ class ApplyTests(unittest.TestCase):
                     settle_seconds=0,
                 )
             )
-        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
 
     def test_allow_gm_warns_and_continues(self):
         def handler(name, arg, calls):
@@ -157,7 +157,7 @@ class ApplyTests(unittest.TestCase):
             if name == "OTHER_USERS":
                 return []
             if name == "VALIDATE":
-                return {"errors": ["Actor: nieznany typ npcc. Dostępne: npc, agent"], "exists": False, "existingType": None}
+                return {"errors": ["Actor: unknown type npcc. Available: npc, agent"], "exists": False, "existingType": None}
             raise AssertionError(name)
 
         job = prep.ApplyJob(
@@ -180,7 +180,7 @@ class ApplyTests(unittest.TestCase):
             if name == "VALIDATE":
                 return {"errors": [], "exists": False, "existingType": None}
             if name == "UPSERT":
-                return {"error": f"{arg['data']['_id']} istnieje jako Item, plik mówi Actor", "stepsDone": []}
+                return {"error": f"{arg['data']['_id']} already exists as Item, but the file says Actor", "stepsDone": []}
             raise AssertionError(name)
 
         job = prep.ApplyJob(
@@ -194,7 +194,7 @@ class ApplyTests(unittest.TestCase):
         )[0]
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["steps"], [])
-        self.assertIn("istnieje jako Item", result["reason"])
+        self.assertIn("already exists as Item", result["reason"])
 
     def test_debug_fail_after_update_is_partial_and_retry_is_ok(self):
         phase = {"fail": True}
@@ -546,7 +546,7 @@ class ApplyTests(unittest.TestCase):
             if name == "VALIDATE":
                 self.assertTrue(logic.is_valid_id(arg["data"]["_id"]))
                 return {
-                    "errors": ['Actor: nieznany typ npcc. Dostępne: npc, agent'],
+                    "errors": ['Actor: unknown type npcc. Available: npc, agent'],
                     "exists": False,
                     "existingType": None,
                 }
@@ -844,8 +844,8 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(out.read_text(encoding="utf-8"), "{}")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("Plik już istnieje", proc.stderr)
-        self.assertNotIn("Foundry nie odpowiada", proc.stderr)
+        self.assertIn("File already exists", proc.stderr)
+        self.assertNotIn("Foundry does not respond", proc.stderr)
 
     def test_unexpected_error_exits_with_code_2(self):
         async def boom(_argv=None):
@@ -859,7 +859,7 @@ class CliTests(unittest.TestCase):
         finally:
             prep.async_main = original
         self.assertEqual(code, 2)
-        self.assertIn("Nieoczekiwany błąd: RuntimeError: strona padła", stderr.getvalue())
+        self.assertIn("Unexpected error: RuntimeError: strona padła", stderr.getvalue())
 
     def test_configure_stdio_reconfigures_cp1252_and_tolerates_stringio(self):
         raw_out = io.BytesIO()
@@ -901,7 +901,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         parsed = json.loads(proc.stdout.strip())
         self.assertIn("agent-łukasz.json", parsed["file"])
-        self.assertTrue(any("Przedmiot systemowy" in err for err in parsed["errors"]))
+        self.assertTrue(any("System item" in err for err in parsed["errors"]))
 
     def test_expand_file_args_expands_globs_in_order_and_rejects_empty_glob(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -921,7 +921,7 @@ class CliTests(unittest.TestCase):
             empty_pattern = (root / "pusto" / "*.json").as_posix()
             with self.assertRaises(prep.UserError) as caught:
                 prep.expand_file_args([empty_pattern])
-            self.assertIn("Brak plików pasujących do wzorca", str(caught.exception))
+            self.assertIn("No files match the pattern", str(caught.exception))
 
     def test_get_accepts_utf8_bom_file_with_polish_name(self):
         class DummyContext:
@@ -956,7 +956,7 @@ class CliTests(unittest.TestCase):
 
     def test_doctor_when_foundry_is_down(self):
         if importlib.util.find_spec("playwright") is None:
-            self.skipTest("playwright nie jest zainstalowany")
+            self.skipTest("playwright is not installed")
         env = os.environ.copy()
         env["FOUNDRY_URL"] = "http://127.0.0.1:39991"
         env["FOUNDRY_USER"] = "Prep"
@@ -972,7 +972,7 @@ class CliTests(unittest.TestCase):
             timeout=90,
         )
         self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("Foundry nie odpowiada pod", proc.stderr)
+        self.assertIn("Foundry does not respond at", proc.stderr)
 
 
 class SmokeFlowTests(unittest.TestCase):
@@ -1078,12 +1078,12 @@ class SmokeFlowTests(unittest.TestCase):
                 )
             )
         self.assertFalse(report["ok"])
-        self.assertEqual(report["results"][-1]["title"], "przerwane")
+        self.assertEqual(report["results"][-1]["title"], "aborted")
         self.assertEqual(world.docs["Actor"], {})
 
 
 class FoundryStandIn:
-    """Mały świat na potrzeby smoke: hooki, keepId i sprzątanie ram."""
+    """Small fake world for smoke: hooks, keepId, and frame cleanup."""
 
     def __init__(self, drop_embedded_ids=False):
         self.docs = {"Actor": {}, "Item": {}, "JournalEntry": {}, "Scene": {}}
@@ -1115,17 +1115,17 @@ class FoundryStandIn:
         errors = []
         known = types.get(document_name)
         if known and data.get("type") and data["type"] not in known:
-            errors.append(f"{document_name}: nieznany typ {data['type']}. Dostępne: {', '.join(known)}")
+            errors.append(f"{document_name}: unknown type {data['type']}. Available: {', '.join(known)}")
         value = (((data.get("system") or {}).get("statistics") or {}).get("str") or {}).get("value")
         if isinstance(value, str):
-            errors.append("Actor: statistics.str.value musi być liczbą")
+            errors.append("Actor: statistics.str.value must be a number")
         embedded_key = {"Actor": "items", "JournalEntry": "pages", "Scene": "levels"}.get(document_name)
         embedded_name = {"Actor": "Item", "JournalEntry": "JournalEntryPage", "Scene": "Level"}.get(document_name)
         for entry in data.get(embedded_key) or []:
             embedded_types = types.get(embedded_name, [])
             if entry.get("type") and embedded_types and entry["type"] not in embedded_types:
                 errors.append(
-                    f"{embedded_name} {entry.get('name')}: nieznany typ {entry['type']}. Dostępne: {', '.join(embedded_types)}"
+                    f"{embedded_name} {entry.get('name')}: unknown type {entry['type']}. Available: {', '.join(embedded_types)}"
                 )
         existing = self.docs[document_name].get(data.get("_id"))
         return {"errors": errors, "exists": existing is not None, "existingType": (existing or {}).get("type")}
@@ -1140,7 +1140,7 @@ class FoundryStandIn:
             embedded = data.pop(embedded_key, []) or []
         for name, coll in self.docs.items():
             if name != document_name and data["_id"] in coll:
-                return {"error": f"{data['_id']} istnieje jako {name}, plik mówi {document_name}", "stepsDone": []}
+                return {"error": f"{data['_id']} already exists as {name}, but the file says {document_name}", "stepsDone": []}
         folder = arg.get("folder")
         if folder:
             if not any(item["name"] == folder and item["type"] == document_name for item in self.folders):
@@ -1164,7 +1164,7 @@ class FoundryStandIn:
         doc = coll[data["_id"]]
         if data.get("type") and doc.get("type") != data["type"]:
             return {
-                "error": f"{data['_id']} istnieje jako {doc.get('type')}, plik mówi {data['type']}",
+                "error": f"{data['_id']} already exists as {doc.get('type')}, but the file says {data['type']}",
                 "stepsDone": [],
             }
         for key, value in data.items():
@@ -1205,7 +1205,7 @@ class FoundryStandIn:
     def js_get(self, arg):
         doc = self.docs[arg["documentName"]].get(arg["id"])
         if not doc:
-            return {"error": "Nie znaleziono dokumentu"}
+            return {"error": "Document not found"}
         return {"data": json.loads(json.dumps(doc))}
 
     def js_agent_state(self, doc_id):

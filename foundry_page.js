@@ -1,17 +1,17 @@
-// Funkcje wykonywane w karcie Foundry. Sekcje rozdziela komentarz // @name.
+// Functions that run in the Foundry tab. A // @name comment separates the sections.
 
 // @name LOGIN
 async ({ userName, password }) => {
   const user = game.users.getName(userName);
-  if (!user) return { ok: false, error: `Brak użytkownika ${userName} w świecie` };
-  if (user.active) return { ok: false, error: `${userName} jest już zalogowany w innej karcie` };
+  if (!user) return { ok: false, error: `No user named ${userName} in the world` };
+  if (user.active) return { ok: false, error: `${userName} is already logged in from another tab` };
   const r = await fetch(foundry.utils.getRoute("join"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ userId: user.id, password, action: "join" })
   });
   const text = await r.text();
-  if (!r.ok) return { ok: false, error: `Logowanie odrzucone (${r.status}): ${text}` };
+  if (!r.ok) return { ok: false, error: `Login rejected (${r.status}): ${text}` };
   return { ok: true, redirect: JSON.parse(text).redirect ?? "/game" };
 }
 
@@ -48,7 +48,7 @@ async ({ userName, password }) => {
 ({ documentName, type }) => {
   const types = game.documentTypes?.[documentName] ?? [];
   if (!types.includes(type)) {
-    return { error: `Nieznany typ ${type} dla ${documentName}. Dostępne: ${types.join(", ")}` };
+    return { error: `Unknown type ${type} for ${documentName}. Available: ${types.join(", ")}` };
   }
   const cls = CONFIG[documentName].documentClass;
   return { data: new cls({ name: "_", type }).toObject() };
@@ -72,7 +72,7 @@ async ({ uuid, documentName, id }) => {
   let doc = null;
   if (uuid) doc = await fromUuid(uuid);
   else doc = game.collections.get(documentName)?.get(id) ?? null;
-  if (!doc) return { error: "Nie znaleziono dokumentu" };
+  if (!doc) return { error: "Document not found" };
   return { data: doc.toObject() };
 }
 
@@ -85,7 +85,7 @@ async ({ uuid, documentName, id }) => {
   const errors = [];
   const types = game.documentTypes?.[documentName];
   if (Array.isArray(types) && types.length && base.type && !types.includes(base.type)) {
-    errors.push(`${documentName}: nieznany typ ${base.type}. Dostępne: ${types.join(", ")}`);
+    errors.push(`${documentName}: unknown type ${base.type}. Available: ${types.join(", ")}`);
   }
   if (!errors.length) {
     try { new cls(base, { strict: true }); }
@@ -95,7 +95,7 @@ async ({ uuid, documentName, id }) => {
     const embeddedTypes = game.documentTypes?.[embeddedName] ?? [];
     for (const entry of embedded) {
       if (entry.type && embeddedTypes.length && !embeddedTypes.includes(entry.type)) {
-        errors.push(`${embeddedName} ${entry.name ?? entry._id}: nieznany typ ${entry.type}. Dostępne: ${embeddedTypes.join(", ")}`);
+        errors.push(`${embeddedName} ${entry.name ?? entry._id}: unknown type ${entry.type}. Available: ${embeddedTypes.join(", ")}`);
         continue;
       }
       try { new CONFIG[embeddedName].documentClass(entry, { strict: true }); }
@@ -124,12 +124,12 @@ async ({ documentName, folder, data, failAfter }) => {
     for (const name of ["Actor", "Item", "JournalEntry", "Scene"]) {
       if (name === documentName) continue;
       const foreign = game.collections.get(name)?.get(base._id);
-      if (foreign) throw new Error(`${base._id} istnieje jako ${name}, plik mówi ${documentName}`);
+      if (foreign) throw new Error(`${base._id} already exists as ${name}, but the file says ${documentName}`);
     }
 
     doc = collection.get(base._id) ?? null;
     if (doc && base.type && doc.type !== base.type) {
-      throw new Error(`${base._id} istnieje jako ${doc.type}, plik mówi ${base.type}`);
+      throw new Error(`${base._id} already exists as ${doc.type}, but the file says ${base.type}`);
     }
 
     if (folder) {
@@ -140,7 +140,7 @@ async ({ documentName, folder, data, failAfter }) => {
 
     if (!doc) {
       if (documentName === "Scene" && embedded.length) {
-        // Bez canvasu Foundry nie robi miniatury, a bez initialLevel scena nie wie, który poziom pokazać.
+        // Without a canvas, Foundry makes no thumbnail, and without initialLevel the scene does not know which level to show.
         base.initialLevel ??= embedded[0]._id;
         base.thumb ??= embedded[0].background?.src ?? null;
       }
@@ -226,7 +226,7 @@ async ({ documentName, folder, data, failAfter }) => {
 async (id) => {
   const doc = game.actors.get(id);
   if (!doc || typeof doc.AddUnarmedAttackItemIfMissing !== "function") {
-    return { ok: false, error: "Brak metody AddUnarmedAttackItemIfMissing" };
+    return { ok: false, error: "Method AddUnarmedAttackItemIfMissing not found" };
   }
   await doc.AddUnarmedAttackItemIfMissing();
   return { ok: true };
@@ -236,7 +236,7 @@ async (id) => {
 async (id) => {
   const doc = game.actors.get(id);
   if (!doc || typeof doc.AddBaseVehicleItemsIfMissing !== "function") {
-    return { ok: false, error: "Brak metody AddBaseVehicleItemsIfMissing" };
+    return { ok: false, error: "Method AddBaseVehicleItemsIfMissing not found" };
   }
   if (doc.items.some((item) => item.name === "Vehicle Frame")) {
     return { ok: false, skipped: true };
@@ -284,14 +284,14 @@ async ({ documents, folderName }) => {
 async ({ dirs }) => {
   const FilePicker = globalThis.foundry?.applications?.apps?.FilePicker ?? globalThis.FilePicker;
   const Picker = FilePicker?.implementation ?? FilePicker;
-  if (!Picker?.browse) return { error: "Brak FilePicker.browse", files: [] };
+  if (!Picker?.browse) return { error: "FilePicker.browse not found", files: [] };
   const files = [];
   for (const dir of dirs ?? []) {
     try {
       const result = await Picker.browse("data", dir);
       for (const file of result?.files ?? []) files.push(file);
     } catch (error) {
-      // Katalogu jeszcze nie ma. Upload go założy.
+      // The directory does not exist yet. The upload creates it.
     }
   }
   return { files };
@@ -301,7 +301,7 @@ async ({ dirs }) => {
 async ({ target, name, base64 }) => {
   const FilePicker = globalThis.foundry?.applications?.apps?.FilePicker ?? globalThis.FilePicker;
   const Picker = FilePicker?.implementation ?? FilePicker;
-  if (!Picker?.upload) return { error: "Brak FilePicker.upload" };
+  if (!Picker?.upload) return { error: "FilePicker.upload not found" };
   const raw = atob(base64);
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
