@@ -20,6 +20,25 @@ import prep
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def run_cli(*args: str, env: dict[str, str | None] | None = None, timeout: int | None = None):
+    child_env = os.environ.copy()
+    for key, value in (env or {}).items():
+        if value is None:
+            child_env.pop(key, None)
+        else:
+            child_env[key] = value
+    return subprocess.run(
+        [sys.executable, str(ROOT / "prep.py"), *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        env=child_env,
+        timeout=timeout,
+    )
+
+
 class ScriptedSession:
     def __init__(self, handler):
         self.handler = handler
@@ -814,14 +833,7 @@ class PublishTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def test_help_lists_commands(self):
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "prep.py"), "--help"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
+        proc = run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for name in ("doctor", "schema", "list", "get", "check", "apply", "smoke", "generate"):
             self.assertIn(name, proc.stdout)
@@ -830,16 +842,17 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "zajete.json"
             out.write_text("{}", encoding="utf-8")
-            env = os.environ.copy()
-            env.update({"FOUNDRY_URL": "http://127.0.0.1:9", "LLM_URL": "http://127.0.0.1:9/v1", "LLM_MODEL": "m"})
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "prep.py"), "generate", "Actor", "npc", "--name", "A", "--brief", "b", "--out", str(out)],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-                env=env,
+            proc = run_cli(
+                "generate",
+                "Actor",
+                "npc",
+                "--name",
+                "A",
+                "--brief",
+                "b",
+                "--out",
+                str(out),
+                env={"FOUNDRY_URL": "http://127.0.0.1:9", "LLM_URL": "http://127.0.0.1:9/v1", "LLM_MODEL": "m"},
                 timeout=30,
             )
             self.assertEqual(out.read_text(encoding="utf-8"), "{}")
@@ -884,20 +897,8 @@ class CliTests(unittest.TestCase):
             actor = root / "agent-łukasz.json"
             doc = {"documentName": "Actor", "data": {"name": "Agent Łukasz", "type": "agent", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}
             actor.write_bytes(b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False).encode("utf-8"))
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "cp1252"
-            env.pop("PYTHONUTF8", None)
             pattern = (root / "*.json").as_posix()
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "prep.py"), "check", pattern],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-                env=env,
-                timeout=30,
-            )
+            proc = run_cli("check", pattern, env={"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": None}, timeout=30)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         parsed = json.loads(proc.stdout.strip())
         self.assertIn("agent-łukasz.json", parsed["file"])
@@ -957,20 +958,8 @@ class CliTests(unittest.TestCase):
     def test_doctor_when_foundry_is_down(self):
         if importlib.util.find_spec("playwright") is None:
             self.skipTest("playwright is not installed")
-        env = os.environ.copy()
-        env["FOUNDRY_URL"] = "http://127.0.0.1:39991"
-        env["FOUNDRY_USER"] = "Prep"
-        env["FOUNDRY_PASSWORD"] = "zle"
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "prep.py"), "doctor"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-            env=env,
-            timeout=90,
-        )
+        env = {"FOUNDRY_URL": "http://127.0.0.1:39991", "FOUNDRY_USER": "Prep", "FOUNDRY_PASSWORD": "zle"}
+        proc = run_cli("doctor", env=env, timeout=90)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("Foundry does not respond at", proc.stderr)
 
