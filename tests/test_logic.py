@@ -1,10 +1,13 @@
 import copy
 import hashlib
 import json
+import os
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -169,6 +172,91 @@ class LocalCheckTests(unittest.TestCase):
         self.assertTrue(result["ok"], result["errors"])
         self.assertEqual(result["missingIds"], [])
 
+    def test_utf8_bom_json_with_polish_name_passes_local_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent-lukasz.json"
+            doc = {"documentName": "Actor", "data": {"name": "Agent Łukasz", "type": "agent"}}
+            raw = b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False).encode("utf-8")
+            path.write_bytes(raw)
+            result = logic.local_check(path, assets_dir=Path(tmp) / "assets")
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["document"]["data"]["name"], "Agent Łukasz")
+
+    def test_backslash_in_image_paths_is_rejected_but_allowed_in_html_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            (assets / "handouty").mkdir(parents=True)
+            (assets / "handouty" / "list.png").write_bytes(b"png")
+            for bad_img in ("prep\\handouty\\list.png", "prep/handouty\\list.png", "assets\\list.png"):
+                doc = npc()
+                doc["data"]["img"] = bad_img
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], bad_img)
+                self.assertTrue(any("backslash" in err.lower() for err in result["errors"]), result["errors"])
+
+            clean = npc()
+            clean["data"]["img"] = "prep/handouty/list.png"
+            clean["data"]["system"] = {"notes": "<p>Ścieżka w raporcie: C:\\Users\\Łukasz\\raport.txt</p>"}
+            ok_result = logic.local_check_document(clean, assets_dir=assets, file_label="npc.json")
+            self.assertTrue(ok_result["ok"], ok_result["errors"])
+
+    def test_case_mismatch_in_filename_or_subdirectory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            (assets / "handouty").mkdir(parents=True)
+            (assets / "handouty" / "mapa.jpg").write_bytes(b"jpg")
+            (assets / "łukasz.png").write_bytes(b"png")
+            cases = [
+                ("prep/handouty/Mapa.JPG", "prep/handouty/mapa.jpg"),
+                ("prep/Handouty/mapa.jpg", "prep/handouty/mapa.jpg"),
+                ("prep/Łukasz.png", "prep/łukasz.png"),
+                ("Prep/łukasz.png", "prep/"),
+            ]
+            for given, expected_hint in cases:
+                doc = npc()
+                doc["data"]["img"] = given
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], given)
+                self.assertTrue(any(expected_hint in err for err in result["errors"]), (given, result["errors"]))
+
+    def test_nfd_on_disk_matches_nfc_in_json_while_nfd_in_json_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            nfd_dir = assets / unicodedata.normalize("NFD", "załączniki")
+            nfd_dir.mkdir(parents=True)
+            nfd_file = nfd_dir / unicodedata.normalize("NFD", "ściana-łukasza.png")
+            nfd_file.write_bytes(b"obraz")
+
+            nfc_ref = unicodedata.normalize("NFC", "prep/załączniki/ściana-łukasza.png")
+            doc = npc()
+            doc["data"]["img"] = nfc_ref
+            ok_result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+            self.assertTrue(ok_result["ok"], ok_result["errors"])
+
+            listed = logic.asset_files(assets)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["target"], unicodedata.normalize("NFC", "prep/załączniki"))
+            self.assertEqual(listed[0]["name"], unicodedata.normalize("NFC", "ściana-łukasza.png"))
+            self.assertEqual(listed[0]["path"], nfc_ref)
+            self.assertEqual(listed[0]["file"].read_bytes(), b"obraz")
+
+            doc_nfd = npc()
+            doc_nfd["data"]["img"] = unicodedata.normalize("NFD", "prep/załączniki/ściana-łukasza.png")
+            bad_result = logic.local_check_document(doc_nfd, assets_dir=assets, file_label="npc.json")
+            self.assertFalse(bad_result["ok"])
+            self.assertTrue(any("NFC" in err for err in bad_result["errors"]), bad_result["errors"])
+
+    def test_drive_colon_and_double_slash_in_prep_ref_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            (assets / "foo.png").write_bytes(b"png")
+            for bad in ("prep/C:foo.png", "prep//foo.png", "prep/a//foo.png"):
+                doc = npc()
+                doc["data"]["img"] = bad
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], bad)
+
 
 def png_bytes(width: int, height: int) -> bytes:
     ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
@@ -332,12 +420,45 @@ class IdAssignmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "a.json"
             logic.write_json_atomic(path, {"name": "Żółć", "n": 1})
+            raw = path.read_bytes()
+            self.assertNotIn(b"\r\n", raw)
             text = path.read_text(encoding="utf-8")
             self.assertIn("Żółć", text)
             self.assertNotIn("\\u", text)
             self.assertEqual(json.loads(text), {"name": "Żółć", "n": 1})
             self.assertTrue(text.endswith("\n"))
             self.assertEqual(text, '{\n  "name": "Żółć",\n  "n": 1\n}\n')
+
+    def test_atomic_write_retries_transient_permission_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lukasz.json"
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def flaky_replace(src, dst):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("zablokowane przez indeksowanie")
+                return real_replace(src, dst)
+
+            with mock.patch("logic.os.replace", side_effect=flaky_replace):
+                logic.write_json_atomic(path, {"name": "Agent Łukasz"}, retries=4, retry_delay=0)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"name": "Agent Łukasz"})
+
+    def test_atomic_write_backs_off_and_cleans_temp_file_when_lock_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lukasz.json"
+            sleeps: list[float] = []
+            with (
+                mock.patch("logic.os.replace", side_effect=PermissionError("zablokowane")),
+                mock.patch("logic.time.sleep", side_effect=sleeps.append),
+            ):
+                with self.assertRaises(PermissionError):
+                    logic.write_json_atomic(path, {"name": "Agent Łukasz"})
+            self.assertEqual(sleeps, [0.05, 0.1, 0.2, 0.4, 0.8])
+            self.assertAlmostEqual(sum(sleeps), 1.55)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class AssetUploadTests(unittest.TestCase):
@@ -387,9 +508,20 @@ class AssetUploadTests(unittest.TestCase):
                     "/prep/b.png",
                     "https://assets.forge-vtt.com/99/prep/c.png",
                     "prep/d.png",
+                    "prep\\handouty\\list.png",
+                    "https://host/worlds/w/prep%5Cportrety%5C%C5%82ukasz.png",
+                    "https://host/prep/s%CC%81ciana.png",
                 ]
             ),
-            {"prep/a.png", "prep/b.png", "prep/c.png", "prep/d.png"},
+            {
+                "prep/a.png",
+                "prep/b.png",
+                "prep/c.png",
+                "prep/d.png",
+                "prep/handouty/list.png",
+                "prep/portrety/łukasz.png",
+                "prep/ściana.png",
+            },
         )
 
     def test_game_url_accepts_a_path_or_an_absolute_redirect(self):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import glob
 import json
 import os
 import sys
@@ -102,6 +103,33 @@ def display_path(path: Path) -> str:
         return path.as_posix()
 
 
+def configure_stdio(stdout=None, stderr=None) -> None:
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    for stream in (out, err):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            # Samo encoding= przestawia errors na "strict"; zostawiamy dotychczasowy tryb
+            # (stderr ma domyślnie "backslashreplace").
+            stream.reconfigure(encoding="utf-8", errors=getattr(stream, "errors", None) or "strict")
+
+
+def expand_file_args(files: list[str]) -> list[Path]:
+    paths: list[Path] = []
+    for item in files:
+        candidate = Path(item)
+        if candidate.exists() or not glob.has_magic(item):
+            paths.append(candidate)
+            continue
+        matches = sorted(
+            (Path(found) for found in glob.glob(item, recursive=True) if Path(found).is_file()),
+            key=lambda p: p.as_posix(),
+        )
+        if not matches:
+            raise UserError(f"Brak plików pasujących do wzorca: {item}")
+        paths.extend(matches)
+    return paths
+
+
 def log(message: str) -> None:
     print(message, file=sys.stderr)
 
@@ -113,7 +141,7 @@ def emit(payload: dict) -> None:
 def load_settings() -> Settings:
     from dotenv import load_dotenv
 
-    load_dotenv(project_root() / ".env")
+    load_dotenv(project_root() / ".env", encoding="utf-8-sig")
     url = os.environ.get("FOUNDRY_URL", "http://127.0.0.1:30000").rstrip("/")
     user = os.environ.get("FOUNDRY_USER", "Prep")
     password = os.environ.get("FOUNDRY_PASSWORD", "")
@@ -268,7 +296,7 @@ class FoundrySession:
         stem = directory / f"{stamp}-{self.command}"
         paths = []
         log_path = stem.with_suffix(".log")
-        log_path.write_text("\n".join(self.console) + ("\n" if self.console else ""), encoding="utf-8")
+        log_path.write_text("\n".join(self.console) + ("\n" if self.console else ""), encoding="utf-8", newline="\n")
         paths.append(log_path)
         if self.page is not None:
             png = stem.with_suffix(".png")
@@ -277,7 +305,7 @@ class FoundrySession:
                 paths.append(png)
             except Exception as exc:
                 self.console.append(f"[screenshot] {exc}")
-                log_path.write_text("\n".join(self.console) + "\n", encoding="utf-8")
+                log_path.write_text("\n".join(self.console) + "\n", encoding="utf-8", newline="\n")
         return paths
 
     async def close(self) -> None:
@@ -583,7 +611,7 @@ async def run_generate(
     if schema.get("error"):
         raise UserError(schema["error"])
     example_name = {"Actor": "npc.json", "Item": "tome.json", "JournalEntry": "handout.json"}[document_name]
-    example = json.loads((project_root() / "examples" / example_name).read_text(encoding="utf-8"))
+    example = json.loads((project_root() / "examples" / example_name).read_text(encoding="utf-8-sig"))
     rules = logic.rules_from_agents(project_root() / "AGENTS.md")
     messages = logic.initial_messages(
         rules=rules,
@@ -640,7 +668,7 @@ async def run_generate(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     artifact = artifacts_dir / f"{stamp}-generate.json"
-    artifact.write_text(last_raw, encoding="utf-8")
+    artifact.write_text(last_raw, encoding="utf-8", newline="\n")
     log(f"Po 3 próbach dalej są błędy. Ostatnia wersja: {artifact}")
     for item in last_errors:
         log(item)
@@ -1119,8 +1147,8 @@ async def _command_get(settings: Settings, target: str) -> int:
         if not path.is_file():
             raise UserError(f"Nie ma pliku {target}")
         try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            document = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise UserError(f"Niepoprawny JSON: {exc}") from exc
         if not isinstance(document, dict) or document.get("documentName") not in logic.DOCUMENT_NAMES:
             raise UserError("documentName musi być Actor, Item, JournalEntry albo Scene")
@@ -1139,7 +1167,7 @@ async def _command_get(settings: Settings, target: str) -> int:
 
 
 async def _command_check(settings: Settings, files: list[str]) -> int:
-    paths = [Path(item) for item in files]
+    paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
     if not any(logic.local_check(path, assets)["ok"] for path in paths):
         results = await check_in_session(_NullSession(), paths, assets)
@@ -1157,7 +1185,7 @@ class _NullSession:
 
 
 async def _command_apply(settings: Settings, files: list[str], allow_gm: bool, fail_after: str | None) -> int:
-    paths = [Path(item) for item in files]
+    paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
     prepared = prepare_apply_paths(paths, assets)
     jobs = [ApplyJob(item.file, item.document) for item in prepared if item.document is not None]
@@ -1243,6 +1271,7 @@ async def async_main(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     try:
         return asyncio.run(async_main(argv))
     except logic.EnvError as exc:

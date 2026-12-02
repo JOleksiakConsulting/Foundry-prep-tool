@@ -8,6 +8,8 @@ import os
 import re
 import secrets
 import string
+import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -73,7 +75,7 @@ def check_result(file: str, *, ok: bool, errors: list, missing_ids: list, will_b
 
 
 def load_js(path: Path) -> dict[str, str]:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     matches = list(SECTION_RE.finditer(text))
     sections = {}
     for index, match in enumerate(matches):
@@ -85,7 +87,7 @@ def load_js(path: Path) -> dict[str, str]:
 
 def local_check(path: Path, assets_dir: Path) -> dict:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return {"ok": False, "errors": [f"Niepoprawny JSON: {exc}"], "missingIds": [], "document": None}
     if not isinstance(document, dict):
@@ -134,10 +136,12 @@ def local_check_document(document: dict, *, assets_dir: Path, file_label: str) -
     if document_name == "Item" and (reason := system_item_name(data)):
         errors.append(f"Przedmiot systemowy w pliku: {reason} (data)")
     for ref in iter_prep_refs(document):
-        resolved = resolve_prep_ref(assets_dir, ref)
-        if resolved is None or not resolved.is_file():
-            relative = ref[len("prep/") :]
-            errors.append(f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})")
+        _resolved, ref_error = check_prep_ref(assets_dir, ref)
+        if ref_error is not None:
+            errors.append(ref_error)
+    for image_ref in _iter_non_prep_image_fields(data):
+        if "\\" in image_ref:
+            errors.append(f"Ścieżka obrazu nie może zawierać backslasha (\\): {image_ref}")
     if document_name == "Scene":
         errors.extend(scene_errors(data, assets_dir))
     return {"ok": not errors, "errors": errors, "missingIds": missing, "document": document}
@@ -159,7 +163,8 @@ def scene_errors(data: dict, assets_dir: Path) -> list[str]:
         errors.append("Scena ma mieć w data.levels dokładnie jeden poziom z background.src")
         return errors
     if not src.startswith("prep/"):
-        errors.append("data.levels[0].background.src musi być ścieżką prep/... do obrazu w content/assets/")
+        if not src.lower().startswith(("prep/", "prep\\")):
+            errors.append("data.levels[0].background.src musi być ścieżką prep/... do obrazu w content/assets/")
         return errors
     given = [key for key in ("width", "height") if key in data]
     for key in given:
@@ -291,7 +296,7 @@ def _note_id(obj: dict, path: str, missing: list[str], errors: list[str], seen: 
 
 def iter_prep_refs(value):
     if isinstance(value, str):
-        if value.startswith("prep/"):
+        if value.lower().startswith(("prep/", "prep\\")):
             yield value
         return
     if isinstance(value, dict):
@@ -303,22 +308,88 @@ def iter_prep_refs(value):
             yield from iter_prep_refs(item)
 
 
-def resolve_prep_ref(assets_dir: Path, ref: str) -> Path | None:
+def _iter_non_prep_image_fields(data: dict):
+    candidates = [data.get("img")]
+    proto = data.get("prototypeToken")
+    if isinstance(proto, dict):
+        texture = proto.get("texture")
+        if isinstance(texture, dict):
+            candidates.append(texture.get("src"))
+    for key, attr in (("items", "img"), ("pages", "src")):
+        entries = data.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    candidates.append(entry.get(attr))
+    levels = data.get("levels")
+    if isinstance(levels, list):
+        for level in levels:
+            if isinstance(level, dict):
+                bg = level.get("background")
+                if isinstance(bg, dict):
+                    candidates.append(bg.get("src"))
+    for item in candidates:
+        if isinstance(item, str) and item and not item.lower().startswith(("prep/", "prep\\")):
+            yield item
+
+
+def check_prep_ref(assets_dir: Path, ref: str) -> tuple[Path | None, str | None]:
+    if "\\" in ref:
+        return None, f"Ścieżka obrazu nie może zawierać backslasha (\\): {ref}"
     if not ref.startswith("prep/"):
-        return None
+        if ref.lower().startswith("prep/"):
+            return None, f"Prefiks ścieżki musi być małymi literami 'prep/': {ref}"
+        return None, f"Ścieżka musi zaczynać się od prep/: {ref}"
+    if unicodedata.normalize("NFC", ref) != ref:
+        return None, f"Ścieżka {ref} nie jest w postaci Unicode NFC"
     relative = ref[len("prep/") :]
     if not relative or relative.endswith("/"):
-        return None
-    parts = Path(relative).parts
-    if any(part in {"", ".", ".."} for part in parts):
-        return None
+        return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
+    segments = relative.split("/")
+    if any(seg in {"", ".", ".."} or ":" in seg for seg in segments):
+        return None, f"Nieprawidłowa ścieżka obrazu: {ref}"
+    if not assets_dir.is_dir():
+        return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
+    current = assets_dir
+    actual_nfc_parts: list[str] = []
+    for index, seg in enumerate(segments):
+        try:
+            entries = os.listdir(current)
+        except OSError:
+            return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
+        exact = [entry for entry in entries if unicodedata.normalize("NFC", entry) == seg]
+        if len(exact) > 1:
+            return None, f"Dwa pliki na dysku odpowiadają tej samej nazwie NFC dla {ref}"
+        if not exact:
+            folded = seg.casefold()
+            ci_matches = sorted(
+                unicodedata.normalize("NFC", entry)
+                for entry in entries
+                if unicodedata.normalize("NFC", entry).casefold() == folded
+            )
+            if ci_matches:
+                hint = "/".join([*actual_nfc_parts, ci_matches[0], *segments[index + 1 :]])
+                return None, f"Wielkość liter w {ref} nie zgadza się z plikiem na dysku (znaleziono prep/{hint})"
+            return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
+        matched = exact[0]
+        actual_nfc_parts.append(seg)
+        current = current / matched
+        if index == len(segments) - 1:
+            if not current.is_file():
+                return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
+        elif not current.is_dir():
+            return None, f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})"
     root = assets_dir.resolve()
-    candidate = (root / Path(*parts)).resolve()
     try:
-        candidate.relative_to(root)
+        current.resolve().relative_to(root)
     except ValueError:
-        return None
-    return candidate
+        return None, f"Nieprawidłowa ścieżka obrazu: {ref}"
+    return current, None
+
+
+def resolve_prep_ref(assets_dir: Path, ref: str) -> Path | None:
+    resolved, _error = check_prep_ref(assets_dir, ref)
+    return resolved
 
 
 def assign_missing_ids(document: dict) -> tuple[dict, list[str]]:
@@ -363,30 +434,54 @@ def with_temporary_ids(data: dict) -> dict:
     return updated["data"]
 
 
-def write_json_atomic(path: Path, document: dict) -> None:
+def write_json_atomic(path: Path, document: dict, *, retries: int = 6, retry_delay: float = 0.05) -> None:
+    # Na Windows antywirus, OneDrive albo indeksowanie potrafią chwilowo zablokować plik.
+    # Odstępy rosną dwukrotnie: 0.05 + 0.1 + 0.2 + 0.4 + 0.8 = ok. 1.5 s łącznie.
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    os.replace(temporary, path)
+    temporary.write_text(payload, encoding="utf-8", newline="\n")
+    delay = retry_delay
+    for attempt in range(retries):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(delay)
+            delay *= 2
 
 
 def asset_files(assets_dir: Path) -> list[dict]:
     if not assets_dir.is_dir():
         return []
     files = []
+    seen_paths: dict[str, Path] = {}
     for src in assets_dir.rglob("*"):
         relative_path = src.relative_to(assets_dir)
         if not src.is_file() or any(part.startswith(".") for part in relative_path.parts):
             continue
-        relative = relative_path.as_posix()
-        parent = relative_path.parent.as_posix()
+        nfc_parts = [unicodedata.normalize("NFC", part) for part in relative_path.parts]
+        relative = "/".join(nfc_parts)
+        parent = "/".join(nfc_parts[:-1])
+        remote_path = f"prep/{relative}"
+        if remote_path in seen_paths:
+            raise EnvError(
+                f"Dwa pliki w content/assets dają tę samą ścieżkę NFC {remote_path}: "
+                f"{seen_paths[remote_path]} oraz {src}"
+            )
+        seen_paths[remote_path] = src
         stat = src.stat()
         files.append(
             {
-                "target": "prep" if parent == "." else f"prep/{parent}",
-                "name": src.name,
-                "path": f"prep/{relative}",
+                "target": "prep" if not parent else f"prep/{parent}",
+                "name": nfc_parts[-1],
+                "path": remote_path,
                 "size": stat.st_size,
                 "mtime": stat.st_mtime_ns,
                 "file": src,
@@ -420,7 +515,7 @@ def normalize_remote_paths(values: list) -> set[str]:
 
 
 def normalize_remote_path(value: str) -> str:
-    raw = unquote(value.split("?", 1)[0].split("#", 1)[0])
+    raw = unicodedata.normalize("NFC", unquote(value.split("?", 1)[0].split("#", 1)[0])).replace("\\", "/")
     if "://" in raw:
         raw = urlparse(raw).path
     raw = raw.lstrip("/")
@@ -443,8 +538,8 @@ def load_upload_index(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -555,7 +650,7 @@ def extract_json_object(text: str) -> dict:
 
 
 def rules_from_agents(path: Path) -> str:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     marker = "## Rules"
     if marker not in text:
         raise ValueError("AGENTS.md nie ma sekcji Rules")

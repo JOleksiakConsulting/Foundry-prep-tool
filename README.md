@@ -76,7 +76,7 @@ chmod 600 .env
 On Windows, in PowerShell, you can do the same:
 
 ```powershell
-icacls .env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
+icacls .env /inheritance:r /grant:r "${env:USERNAME}:(R,W)"
 ```
 
 7. In `.env`, set `FOUNDRY_PASSWORD` to the `Prep` password.

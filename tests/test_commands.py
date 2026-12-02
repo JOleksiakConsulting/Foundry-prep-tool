@@ -7,8 +7,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -582,6 +584,76 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(results[0]["missingIds"], ["data"])
         self.assertEqual(results[0]["willBe"], "created")
 
+    def test_agent_lukasz_full_apply_and_publish_with_polish_diacritics(self):
+        world = FoundryStandIn()
+        remote: set[str] = set()
+
+        def handler(name, arg, _calls):
+            if name == "LIST_REMOTE":
+                return {"files": [f"https://host/{path}" for path in sorted(remote)]}
+            if name == "UPLOAD_ASSET":
+                remote.add(arg["path"])
+                return {"path": "https://host/" + arg["path"]}
+            return world.dispatch(name, arg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            nfd_dir = assets / unicodedata.normalize("NFD", "portrety")
+            nfd_dir.mkdir(parents=True)
+            (nfd_dir / unicodedata.normalize("NFD", "łukasz-ścibor.png")).write_bytes(b"png")
+            index_path = root / "asset-index.json"
+            actor_path = root / "agent-lukasz.json"
+            doc = {
+                "documentName": "Actor",
+                "folder": "Zespół Łukasza",
+                "data": {
+                    "name": "Agent Łukasz",
+                    "type": "agent",
+                    "img": "prep/portrety/łukasz-ścibor.png",
+                    "system": {"notes": "<p>Śledczy z Łodzi — zażółć gęślą jaźń.</p>"},
+                },
+            }
+            actor_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
+
+            prepared = prep.prepare_apply_paths([actor_path], assets)
+            self.assertIsNone(prepared[0].early)
+            saved_bytes = actor_path.read_bytes()
+            self.assertFalse(saved_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", saved_bytes)
+            saved_doc = json.loads(saved_bytes.decode("utf-8"))
+            doc_id = saved_doc["data"]["_id"]
+            self.assertTrue(logic.is_valid_id(doc_id))
+            self.assertEqual(saved_doc["data"]["name"], "Agent Łukasz")
+
+            session = ScriptedSession(handler)
+            with contextlib.redirect_stderr(io.StringIO()):
+                uploaded_first = run(prep.publish_assets(session, assets, index_path))
+                uploaded_second = run(prep.publish_assets(session, assets, index_path))
+            self.assertEqual(uploaded_first, ["prep/portrety/łukasz-ścibor.png"])
+            self.assertEqual(uploaded_second, [])
+
+            jobs = [prep.ApplyJob(prepared[0].file, prepared[0].document)]
+            first = run(
+                prep.apply_in_session(
+                    session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+                )
+            )[0]
+            self.assertEqual(first["status"], "ok", first)
+            self.assertEqual(first["action"], "created")
+            self.assertEqual(first["mismatches"], [])
+
+            second = run(
+                prep.apply_in_session(
+                    session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+                )
+            )[0]
+            self.assertEqual(second["status"], "ok", second)
+            self.assertEqual(second["action"], "updated")
+            stored = world.docs["Actor"][doc_id]
+            self.assertEqual(stored["name"], "Agent Łukasz")
+            self.assertEqual(len(prep._unarmed(stored)), 1)
+
 
 class GenerateTests(unittest.TestCase):
     def test_retries_then_writes_without_touching_existing_file(self):
@@ -747,6 +819,7 @@ class CliTests(unittest.TestCase):
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -764,6 +837,7 @@ class CliTests(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 env=env,
                 timeout=30,
@@ -787,6 +861,99 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("Nieoczekiwany błąd: RuntimeError: strona padła", stderr.getvalue())
 
+    def test_configure_stdio_reconfigures_cp1252_and_tolerates_stringio(self):
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        out = io.TextIOWrapper(raw_out, encoding="cp1252")
+        err = io.TextIOWrapper(raw_err, encoding="cp1252", errors="backslashreplace")
+        prep.configure_stdio(out, err)
+        self.assertEqual(out.errors, "strict")
+        self.assertEqual(err.errors, "backslashreplace")
+        out.write("Agent Łukasz\n")
+        err.write("Nie udało się\n")
+        err.write("zły bajt: \udcff\n")
+        out.flush()
+        err.flush()
+        self.assertEqual(raw_out.getvalue().decode("utf-8"), "Agent Łukasz\n")
+        self.assertEqual(raw_err.getvalue().decode("utf-8"), "Nie udało się\nzły bajt: \\udcff\n")
+        prep.configure_stdio(io.StringIO(), None)
+
+    def test_subprocess_pipe_with_cp1252_env_still_outputs_utf8_for_polish_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actor = root / "agent-łukasz.json"
+            doc = {"documentName": "Actor", "data": {"name": "Agent Łukasz", "type": "agent", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}
+            actor.write_bytes(b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "cp1252"
+            env.pop("PYTHONUTF8", None)
+            pattern = (root / "*.json").as_posix()
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "prep.py"), "check", pattern],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                env=env,
+                timeout=30,
+            )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        parsed = json.loads(proc.stdout.strip())
+        self.assertIn("agent-łukasz.json", parsed["file"])
+        self.assertTrue(any("Przedmiot systemowy" in err for err in parsed["errors"]))
+
+    def test_expand_file_args_expands_globs_in_order_and_rejects_empty_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = root / "items"
+            items.mkdir()
+            (items / "b-łukasz.json").write_text("{}", encoding="utf-8")
+            (items / "a-żółć.json").write_text("{}", encoding="utf-8")
+            (items / "podkatalog.json").mkdir()
+            pattern = (items / "*.json").as_posix()
+            expanded = prep.expand_file_args([pattern])
+            self.assertEqual([p.name for p in expanded], ["a-żółć.json", "b-łukasz.json"])
+
+            literal_missing = (root / "brak.json").as_posix()
+            self.assertEqual(prep.expand_file_args([literal_missing]), [Path(literal_missing)])
+
+            empty_pattern = (root / "pusto" / "*.json").as_posix()
+            with self.assertRaises(prep.UserError) as caught:
+                prep.expand_file_args([empty_pattern])
+            self.assertIn("Brak plików pasujących do wzorca", str(caught.exception))
+
+    def test_get_accepts_utf8_bom_file_with_polish_name(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        doc_id = "LukaszAgent00001"
+        session = ScriptedSession(
+            lambda name, arg, _c: {"data": {"_id": arg["id"], "name": "Agent Łukasz", "type": "agent"}}
+            if name == "GET"
+            else None
+        )
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent-lukasz.json"
+            payload = {"documentName": "Actor", "data": {"_id": doc_id, "name": "Agent Łukasz", "type": "agent"}}
+            path.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = run(prep._command_get(settings, str(path)))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["name"], "Agent Łukasz")
+
     def test_doctor_when_foundry_is_down(self):
         if importlib.util.find_spec("playwright") is None:
             self.skipTest("playwright nie jest zainstalowany")
@@ -799,6 +966,7 @@ class CliTests(unittest.TestCase):
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
             env=env,
             timeout=90,
