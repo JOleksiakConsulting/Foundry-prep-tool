@@ -9,6 +9,12 @@ The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Other syste
 The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
 It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
 
+## Download
+
+Get this folder onto your computer (e.g. by cloning this repo), then open it in your assistant. The assistant can clone the repository for you if you don't know how. Paste the address of this project page and tell it to clone the repository and follow this file.
+
+To download it yourself, click the green **Code** button at the top of the project page and choose **Download ZIP**. Unpack the archive and open the folder it contains. In Cursor, open the folder. In Claude Desktop, attach it. In Codex, make it the local project.
+
 <details>
 <summary><strong>Install tools before you start</strong></summary>
 
