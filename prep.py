@@ -860,11 +860,11 @@ async def smoke_in_session(
         checked = logic.local_check_document(poisoned, assets_dir=assets, file_label="agent.json")
         again = await _fetch(session, "Actor", ids["agent"])
         if checked["ok"] or not any("Unarmed Attack" in error for error in checked["errors"]):
-            rows.append(_row(7, "system item rejected", "FAIL", "check let Unarmed Attack through"))
+            rows.append(_row(8, "system item rejected", "FAIL", "check let Unarmed Attack through"))
         elif len(_unarmed(again)) != 1:
-            rows.append(_row(7, "system item rejected", "FAIL", "the world changed"))
+            rows.append(_row(8, "system item rejected", "FAIL", "the world changed"))
         else:
-            rows.append(_row(7, "system item rejected", "PASS", "check rejected Unarmed Attack, world unchanged"))
+            rows.append(_row(8, "system item rejected", "PASS", "check rejected Unarmed Attack, world unchanged"))
 
         npc_doc = json.loads(paths["npc"].read_text(encoding="utf-8"))
         npc_doc["data"].setdefault("items", []).append(
@@ -911,7 +911,7 @@ async def smoke_in_session(
             try:
                 await session.evaluate("DELETE_CREATED", {"documents": documents, "folderName": SMOKE_FOLDER})
             except Exception as exc:
-                rows.append(_row(9, "cleanup", "FAIL", str(exc)))
+                rows.append(_row(10, "cleanup", "FAIL", str(exc)))
     report = {"ok": all(row["status"] != "FAIL" for row in rows), "results": rows}
     _print_smoke(report)
     return report
@@ -1016,9 +1016,9 @@ def _judge_scene(result: dict | None, scene: dict) -> dict:
         and size == (1, 1)
     )
     if ok:
-        return _row(10, "scene", "PASS", "one level with a background, size from the image, thumbnail set")
+        return _row(6, "scene", "PASS", "one level with a background, size from the image, thumbnail set")
     return _row(
-        10,
+        6,
         "scene",
         "FAIL",
         f"{_status_detail(result)}; levels={len(levels)}; initialLevel={scene.get('initialLevel')}; "
@@ -1032,9 +1032,9 @@ def _judge_reapply(results: list[dict], before: dict, after: dict, attacks: int,
     bad = [item for item in results if item["status"] != "ok" or item["action"] != "updated"]
     counts_ok = before == after and attacks == 1 and frames == 1 and cleaned == []
     if not bad and counts_ok:
-        return _row(6, "reapply", "PASS", "updated, counts unchanged, no new world frames")
+        return _row(7, "reapply", "PASS", "updated, counts unchanged, no new world frames")
     return _row(
-        6,
+        7,
         "reapply",
         "FAIL",
         f"errors={len(bad)}; before={before}; after={after}; attacks={attacks}; frames={frames}; cleaned={len(cleaned)}",
@@ -1045,9 +1045,9 @@ def _judge_partial(partial: dict, repaired: dict, actor: dict, first_id: str, se
     ids = [item.get("_id") for item in actor.get("items") or []]
     once = ids.count(first_id) == 1 and ids.count(second_id) == 1 and len(ids) == 2
     if partial["status"] == "partial" and repaired["status"] == "ok" and once:
-        return _row(8, "partial", "PASS", "partial first, then each weapon exactly once")
+        return _row(9, "partial", "PASS", "partial first, then each weapon exactly once")
     return _row(
-        8,
+        9,
         "partial",
         "FAIL",
         f"partial={partial['status']}; then={repaired['status']}; ids={ids}",

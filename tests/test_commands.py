@@ -1149,6 +1149,7 @@ class SmokeFlowTests(unittest.TestCase):
                 )
             )
         self.assertTrue(report["ok"], json.dumps(report, ensure_ascii=False, indent=2))
+        self.assertEqual([row["n"] for row in report["results"]], list(range(1, len(report["results"]) + 1)))
         self.assertTrue(all(row["status"] != "FAIL" for row in report["results"]))
         self.assertEqual(world.docs["Actor"], {})
         self.assertEqual(world.docs["Item"], {})
