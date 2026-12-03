@@ -1287,10 +1287,325 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(stdout.getvalue())["name"], "Agent Łukasz")
 
+    def test_list_single_and_multiple_collections_in_one_session(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        def handler(name, arg, _calls):
+            self.assertEqual(name, "LIST")
+            if arg["documentName"] == "Actor":
+                return [] if arg["folder"] == "Handouts" else [{"_id": "A" * 16, "name": "Guard", "type": "npc", "folder": None}]
+            if arg["documentName"] == "JournalEntry":
+                return [{"_id": "J" * 16, "name": "Note", "type": None, "folder": arg["folder"]}]
+            return []
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+
+        single_session = ScriptedSession(handler)
+        single_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(single_session)) as browser,
+            contextlib.redirect_stdout(single_out),
+        ):
+            code = run(prep._command_list(settings, ["Actor"], None, "npc"))
+        self.assertEqual(code, 0)
+        self.assertEqual(browser.call_count, 1)
+        self.assertEqual(json.loads(single_out.getvalue()), [{"_id": "A" * 16, "name": "Guard", "type": "npc", "folder": None}])
+        self.assertEqual(single_session.calls, [("LIST", {"documentName": "Actor", "folder": None, "type": "npc"})])
+
+        multi_session = ScriptedSession(handler)
+        multi_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(multi_session)) as browser,
+            contextlib.redirect_stdout(multi_out),
+        ):
+            code = run(prep._command_list(settings, ["Actor", "JournalEntry"], "Handouts", None))
+        self.assertEqual(code, 0)
+        self.assertEqual(browser.call_count, 1)
+        self.assertEqual(
+            json.loads(multi_out.getvalue()),
+            {
+                "Actor": [],
+                "JournalEntry": [{"_id": "J" * 16, "name": "Note", "type": None, "folder": "Handouts"}],
+            },
+        )
+        self.assertEqual(
+            multi_session.calls,
+            [
+                ("LIST", {"documentName": "Actor", "folder": "Handouts", "type": None}),
+                ("LIST", {"documentName": "JournalEntry", "folder": "Handouts", "type": None}),
+            ],
+        )
+
+    def test_list_invalid_args_exit_1_before_browser(self):
+        for argv, expected in (
+            (["list", "Unknown"], "Unknown document collection"),
+            (["list", "Actor", "Actor"], "Duplicate document collection"),
+            (["list", "Actor", "Item", "--type", "npc"], "--type cannot be used with multiple collections"),
+        ):
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(prep, "FoundrySession") as browser,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = prep.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr.getvalue())
+                browser.assert_not_called()
+
+    def test_schema_single_and_batch_in_one_session(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        known = {
+            ("Actor", "npc"): {"name": "_", "type": "npc", "system": {}},
+            ("Item", "weapon"): {"name": "_", "type": "weapon", "system": {}},
+        }
+
+        def handler(name, arg, _calls):
+            self.assertEqual(name, "SCHEMA")
+            pair = (arg["documentName"], arg["type"])
+            if pair in known:
+                return {"data": known[pair]}
+            return {"error": f"Unknown type {arg['type']} for {arg['documentName']}. Available: weapon, gear"}
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+
+        # Classic single mode keeps bare schema object
+        single_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(ScriptedSession(handler))) as browser,
+            contextlib.redirect_stdout(single_out),
+        ):
+            code = run(prep._command_schema(settings, ["Actor", "npc"]))
+        self.assertEqual(code, 0)
+        self.assertEqual(browser.call_count, 1)
+        self.assertEqual(json.loads(single_out.getvalue()), known[("Actor", "npc")])
+
+        # Classic single mode unknown type raises UserError (exit code 1 via main)
+        single_err = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(ScriptedSession(handler))),
+            contextlib.redirect_stderr(single_err),
+        ):
+            code = prep.main(["schema", "Item", "typo"])
+        self.assertEqual(code, 1)
+        self.assertIn("Available: weapon, gear", single_err.getvalue())
+
+        # Batch mode with a single Doc:type pair still returns keyed object
+        one_pair_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(ScriptedSession(handler))) as browser,
+            contextlib.redirect_stdout(one_pair_out),
+        ):
+            code = run(prep._command_schema(settings, ["Actor:npc"]))
+        self.assertEqual(code, 0)
+        self.assertEqual(browser.call_count, 1)
+        self.assertEqual(json.loads(one_pair_out.getvalue()), {"Actor:npc": {"ok": True, "data": known[("Actor", "npc")]}})
+
+        # Batch mode with multiple pairs runs in one session
+        batch_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(ScriptedSession(handler))) as browser,
+            contextlib.redirect_stdout(batch_out),
+        ):
+            code = run(prep._command_schema(settings, ["Actor:npc", "Item:weapon"]))
+        self.assertEqual(code, 0)
+        self.assertEqual(browser.call_count, 1)
+        self.assertEqual(
+            json.loads(batch_out.getvalue()),
+            {
+                "Actor:npc": {"ok": True, "data": known[("Actor", "npc")]},
+                "Item:weapon": {"ok": True, "data": known[("Item", "weapon")]},
+            },
+        )
+
+        # Partial failure in batch mode prints valid schemas + error on the bad key and exits with code 1
+        partial_out = io.StringIO()
+        with (
+            mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(ScriptedSession(handler))) as browser,
+            contextlib.redirect_stdout(partial_out),
+        ):
+            code = run(prep._command_schema(settings, ["Actor:npc", "Item:typo"]))
+        self.assertEqual(code, 1)
+        self.assertEqual(browser.call_count, 1)
+        parsed = json.loads(partial_out.getvalue())
+        self.assertEqual(parsed["Actor:npc"], {"ok": True, "data": known[("Actor", "npc")]})
+        self.assertFalse(parsed["Item:typo"]["ok"])
+        self.assertIn("Available: weapon, gear", parsed["Item:typo"]["error"])
+
+    def test_schema_invalid_args_exit_1_before_browser(self):
+        for argv, expected in (
+            (["schema", "Actor", "npc", "Item:weapon"], "Do not mix"),
+            (["schema", "Actor:"], "Invalid schema target"),
+            (["schema", "Unknown", "npc"], "Unknown document"),
+            (["schema", "Unknown:npc"], "Unknown document"),
+            (["schema", "Actor:npc", "Actor:npc"], "Duplicate schema target"),
+            (["schema", "Actor"], "Use 'schema <Document> <type>'"),
+        ):
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(prep, "FoundrySession") as browser,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = prep.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr.getvalue())
+                browser.assert_not_called()
+
+    def test_foundry_session_blocks_before_starting_browser_when_limit_reached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions_path = root / "artifacts" / "sessions.json"
+            logic.claim_session_slot(
+                sessions_path,
+                "https://myworld.forge-vtt.com",
+                max_sessions=2,
+                window_minutes=30,
+            )
+            logic.claim_session_slot(
+                sessions_path,
+                "https://myworld.forge-vtt.com",
+                max_sessions=2,
+                window_minutes=30,
+            )
+            settings = prep.Settings(
+                "https://myworld.forge-vtt.com",
+                "Prep",
+                "x",
+                None,
+                None,
+                None,
+                max_sessions=2,
+                session_window_minutes=30,
+            )
+            session = prep.FoundrySession("list", settings)
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(session, "_start", new_callable=mock.AsyncMock) as start_browser,
+                mock.patch.object(session, "_capture", new_callable=mock.AsyncMock) as capture,
+            ):
+                with self.assertRaises(logic.EnvError) as caught:
+                    run(session.__aenter__())
+            self.assertIn("Session limit reached", str(caught.exception))
+            start_browser.assert_not_called()
+            capture.assert_not_called()
+
+            # Through main(), hitting the session limit exits with code 2 (EnvError)
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "load_settings", return_value=settings),
+                mock.patch.object(prep.FoundrySession, "_start", new_callable=mock.AsyncMock) as start_browser,
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = prep.main(["doctor"])
+            self.assertEqual(code, 2)
+            self.assertIn("Session limit reached", stderr.getvalue())
+            start_browser.assert_not_called()
+
+            # Active lock was released when claim_session_slot rejected the session
+            probe = logic.active_session_lock(root / "artifacts" / "active.lock")
+            probe.acquire()
+            probe.release()
+
+    def test_foundry_session_rejects_parallel_session_before_claiming_slot_or_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            holder = logic.active_session_lock(root / "artifacts" / "active.lock")
+            holder.acquire()
+            try:
+                settings = prep.Settings(
+                    "https://myworld.forge-vtt.com",
+                    "Prep",
+                    "x",
+                    None,
+                    None,
+                    None,
+                    max_sessions=30,
+                    session_window_minutes=30,
+                )
+                session = prep.FoundrySession("list", settings)
+                with (
+                    mock.patch.object(prep, "project_root", return_value=root),
+                    mock.patch.object(session, "_start", new_callable=mock.AsyncMock) as start_browser,
+                    mock.patch.object(session, "_capture", new_callable=mock.AsyncMock) as capture,
+                ):
+                    with self.assertRaises(logic.EnvError) as caught:
+                        run(session.__aenter__())
+                self.assertIn("Another prep session is already running", str(caught.exception))
+                start_browser.assert_not_called()
+                capture.assert_not_called()
+                self.assertFalse((root / "artifacts" / "sessions.json").exists())
+            finally:
+                holder.release()
+
+    def test_load_settings_reads_and_validates_session_limit_env_vars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text(
+                (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("FOUNDRY_", "LLM_"))}
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+            ):
+                settings = prep.load_settings()
+            self.assertEqual(settings.max_sessions, 30)
+            self.assertEqual(settings.session_window_minutes, 30)
+
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "FOUNDRY_MAX_SESSIONS": "0", "FOUNDRY_SESSION_WINDOW_MINUTES": "15"},
+                    clear=True,
+                ),
+            ):
+                disabled = prep.load_settings()
+            self.assertEqual(disabled.max_sessions, 0)
+            self.assertEqual(disabled.session_window_minutes, 15)
+
+            for bad_env in (
+                {"FOUNDRY_MAX_SESSIONS": "-1"},
+                {"FOUNDRY_MAX_SESSIONS": "many"},
+                {"FOUNDRY_SESSION_WINDOW_MINUTES": "0"},
+            ):
+                with self.subTest(bad_env=bad_env):
+                    with (
+                        mock.patch.object(prep, "project_root", return_value=root),
+                        mock.patch.dict(os.environ, {**clean_env, **bad_env}, clear=True),
+                    ):
+                        with self.assertRaises(prep.UserError):
+                            prep.load_settings()
+
     def test_doctor_when_foundry_is_down(self):
         if importlib.util.find_spec("playwright") is None:
             self.skipTest("playwright is not installed")
-        env = {"FOUNDRY_URL": "http://127.0.0.1:39991", "FOUNDRY_USER": "Prep", "FOUNDRY_PASSWORD": "zle"}
+        env = {
+            "FOUNDRY_URL": "http://127.0.0.1:39991",
+            "FOUNDRY_USER": "Prep",
+            "FOUNDRY_PASSWORD": "zle",
+            "FOUNDRY_MAX_SESSIONS": "0",
+        }
         proc = run_cli("doctor", env=env, timeout=90)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("Foundry does not respond at", proc.stderr)

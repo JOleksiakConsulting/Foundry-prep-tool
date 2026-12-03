@@ -1,25 +1,40 @@
 # Foundry world prep
 
-You work in this tool's directory. You get a list of things to prepare (NPCs, items, handouts, scenes). Make them one at a time, in the order of the list.
+You work in this tool's directory. You get a list of things to prepare (NPCs, items, handouts, scenes). Prepare them in local batches and write each batch to Foundry in as few sessions as possible.
+
+## Running prep
+
+- Run `prep` commands one at a time, never in parallel. If a command is still running in the background, wait for it to finish. If you get `Another prep session is already running.`, wait for the earlier command to finish and run yours once more; do not retry in a loop.
+- Do not edit `.env`, and do not edit or delete `artifacts/sessions.json`.
+- Exit code `2` (`EnvError`) is a problem with the environment, not with your files. Do not edit the files. `apply` may already have written `_id` values (and scene sizes) to them; never remove or change those.
+  - `Players are logged in`: stop immediately, without asking and without retrying. You do not work during a game session.
+  - `Another GM is logged in`: stop and ask the GM whether you may use `--allow-gm`.
+  - Anything else (session limit reached, upload error, Foundry not responding, a session failure in the middle of a batch): add every `"status": "ok"` line from stdout to `content/PROGRESS.md`, stop, and report the error to the GM.
 
 ## At the start of every work session
 
 1. `uv run prep doctor`. If it is not `ok`, stop and report the message. Do not try to start Foundry or the world.
 2. Read `content/PROGRESS.md`, so you do not make again what is already done. If the file does not exist, create it with the first entry.
+3. Run one `uv run prep list <collections>` for all collections on the input list (for example, `uv run prep list Actor Item JournalEntry Scene`). With one collection, stdout is a JSON array; with more, it is an object keyed by collection name.
+4. Check for duplicate or similar names against the `list` output, `content/PROGRESS.md` (and existing files in `content/`), and within the input list itself. If something already exists under a similar name with no file in `content/`, or if any entry is unclear (statistics, who is who), ask the GM in one message before writing files.
+5. Run one `uv run prep schema <Document:type> ...` for every type you need and do not already have in this session, including embedded types (for example, `uv run prep schema Actor:npc Item:weapon JournalEntryPage:text Scene:base Level:base`). Reuse those schemas for the rest of the session.
+   - If a pair returns `ok: false`, use the other pairs, take the valid type name from the `Available:` list in its `error`, and run `schema` again only for the corrected pair. Never repeat an invalid pair.
+   - Use only keys listed in the schema. Skill names are the keys of `system.skills`, e.g. `alertness`, `firearms`, `heavy_machiner`.
 
-## For each entry on the list
+## For each batch (15–30 files)
 
-1. `uv run prep list <Actor|Item|JournalEntry|Scene>` and check that the thing does not already exist under a similar name. If it exists and has no file in `content/`, ask instead of making a second one.
-2. If you do not know the fields of a type: `uv run prep schema Actor npc` (or `Item weapon`, `JournalEntryPage text`, `Scene base`). Use only the keys listed there. Skill names are the keys of `system.skills`, e.g. `alertness`, `firearms`, `heavy_machiner`.
-3. Write the file: actors in `content/actors/`, world items in `content/items/`, handouts in `content/journal/`, scenes in `content/scenes/`. File name: short, lowercase, hyphens, e.g. `night-guard.json`. Format as in `examples/`.
-4. `uv run prep check <file>`. Fix the errors until it is `ok`. `check` does not change the file. Missing `_id` values (`missingIds`) are fine, `apply` adds them.
-5. `uv run prep apply <file>`. If the command exits with code `2`, do not edit the file: stop and report the message (for logged-in players or another GM, follow the rules below). Otherwise look at `status`:
-   - `ok`: continue.
-   - `partial`: run `apply` on the same file again. If it is `partial` again, stop and report.
-   - `incomplete`: read `reason` and `mismatches`. Fix a typo in a field name in the file and run `apply` again. `missingSystemItem` or `duplicateSystemItem`: stop and report, do not fix it by hand.
-   - `error`: fix the file according to the message.
-6. `uv run prep get <file>` and check that the world has what it should.
-7. Add a line to `content/PROGRESS.md`: date, file, name, UUID, status.
+Do not mix older files from `content/` into a batch — `apply` overwrites any fields present in the files you pass, which can overwrite edits the GM made in Foundry. Keep each batch to about 15–30 newly written or modified files, because the active-player guard runs once at the start of `apply`, not between files.
+
+1. Write the files locally in the order of the list: actors in `content/actors/`, world items in `content/items/`, handouts in `content/journal/`, scenes in `content/scenes/`. File name: short, lowercase, hyphens, e.g. `night-guard.json`. Format as in `examples/`.
+2. Before `check`, compare every final `data.name` in the batch against the `list` output, `content/PROGRESS.md`, and each other. If the earlier `list` output may be out of date (the session was resumed, the GM edited Foundry, `--allow-gm` is in use) or is no longer in context, run one fresh multi-collection `list` first. If a similar name collides, stop and ask the GM.
+3. Run one `uv run prep check <file1> <file2> ...` with the explicit files of the batch (never a directory glob like `*.json`). Missing `_id` values (`missingIds`) are fine; `apply` adds them.
+   - Asset path errors in `content/assets/` (reported on every file): fix the filenames there and any `prep/...` references to renamed files, then run `check` on the batch again.
+   - Document errors: fix all failing files, then run one `check` on all of them together, never one file at a time. If errors remain after 3 fix rounds, stop and ask the GM.
+4. Run one `uv run prep apply <file1> <file2> ...` with the explicit verified files of the batch. On exit code `2`, follow "Running prep". On exit code `0` or `1`:
+   - First, add a line to `content/PROGRESS.md` (date, file, name, UUID, status) for every file with `"status": "ok"`. Never run `apply` again on files that returned `ok`.
+   - `missingSystemItem` or `duplicateSystemItem`: stop and report; do not fix it by hand.
+   - `partial`, `incomplete`, or `error`: fix all fixable `error` and `incomplete` files, then run one `apply` on all remaining files (`partial` + fixed). Retry a `partial` file at most once; if it returns `partial` again, stop and report. If `error` or `incomplete` files remain after 3 fix rounds, stop and ask the GM.
+5. Run `uv run prep get <file>` only when `reason`/`mismatches` of a non-`ok` result are not enough to see what is in the world, or when you need to inspect an existing world document before updating it. Do not run `get` after `"status": "ok"`.
 
 ## Rules
 
@@ -28,7 +43,6 @@ You work in this tool's directory. You get a list of things to prepare (NPCs, it
 - Do not change or remove `_id` in files. `apply` adds them.
 - You never delete anything in the world. The tool has no command to delete documents, and it stays that way. The tool deletes only what it made itself: `smoke` removes the documents of its own test run, and `apply` on a vehicle removes the extra "Vehicle Frame" item that the system adds to the world's Items.
 - `apply` sends image files through the Foundry upload. Do not edit the world data directory by hand, and never edit `.ldb`, `.log`, or `MANIFEST` files.
-- If `apply` reports logged-in players, stop. You do not work during a game session. If it reports another logged-in GM, ask whether you may use `--allow-gm`.
 - Do not put items that the system adds into `items`: "Unarmed Attack" on an agent, "Vehicle Frame" on a vehicle. They appear on their own.
 - Do not set `img` on world items, the system picks the icon. Put portrait, handout, and scene images in `content/assets/`, and reference them as `prep/...` using forward slashes (`/`) and the exact file and folder letter case on disk.
 - The fields `notes`, `description`, `handlerNotes` and the text of journal pages are HTML (`<p>…</p>`).

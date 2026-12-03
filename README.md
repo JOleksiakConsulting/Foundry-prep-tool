@@ -7,7 +7,7 @@ The tool writes actors, items, handouts, and scenes to a running Foundry VTT wor
 The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Foundry 13 and the Delta Green system version 1.6.6 or 1.7.0 might work for actors (Agents, NPCs, monsters, vehicles) and handouts, but it will not work for Scenes.
 
 The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
-It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
+It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. Every CLI command (including `generate`) opens its own browser session, so the assistant procedure in `AGENTS.md` builds an explicit list of paths and batches `list`, `schema`, `check`, and `apply`. As a safety guard against runaway loops, `prep` allows at most 30 browser sessions per 30 minutes per `FOUNDRY_URL` by default (tracked in `artifacts/sessions.json`); override this in `.env` with `FOUNDRY_MAX_SESSIONS` (`0` disables the limit) and `FOUNDRY_SESSION_WINDOW_MINUTES`. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
 
 ## Download
 
@@ -100,7 +100,7 @@ There are two ways. They do not depend on each other. You can use one, the other
 
 ### An assistant in this folder
 
-`AGENTS.md` is the procedure: one document at a time, `list`, `schema`, `check`, `apply`, then a line in `content/PROGRESS.md`. Tell the assistant to follow that file.
+`AGENTS.md` is the procedure: `doctor`, one `list` and one `schema` call for the collections and types you need, local batch authoring (15–30 files), one `check` and one `apply` per batch, then lines in `content/PROGRESS.md` (`get` only when a write is not `ok`). Tell the assistant to follow that file.
 
 The assistant must read and write files in this directory and run `uv run prep`. That works in Cursor with this folder open, in Claude Code, in the Claude Desktop app when this folder is attached, and in Codex in the ChatGPT desktop app or the Codex CLI when this folder is the local project.
 
@@ -184,14 +184,16 @@ Do not put "Unarmed Attack" or "Vehicle Frame" in `items`. The system adds these
 
 ## Commands
 
-`list` accepts `--folder`. `check` and `apply` accept file paths. To pass a directory, use a shell glob.
+`list` accepts one or more collections and `--folder` (`--type` works with a single collection). `schema` accepts either `<Document> <type>` or one or more `<Document:type>` pairs in one session. `check` and `apply` accept explicit file paths or shell globs. A shell glob intentionally processes every matching file: in `apply`, it re-applies previously saved files too and can overwrite fields edited by hand in Foundry, so pass explicit paths when applying only a new batch.
 
 ```bash
 uv run prep doctor
 uv run prep list Item
+uv run prep list Actor Item JournalEntry Scene
 uv run prep list Item --folder "Melee weapons"
 uv run prep list Actor --type npc
 uv run prep schema Actor npc
+uv run prep schema Actor:npc Item:weapon JournalEntryPage:text Scene:base
 uv run prep get content/items/melee/knife.json
 uv run prep get Item.OsW9m877sce0LdsO
 uv run prep check content/items/firearms/*.json
@@ -205,8 +207,8 @@ uv run prep generate Actor npc --name "Night Guard" --brief "night guard" --out 
 | Command | Action |
 |---|---|
 | `doctor` | Checks that the world is on, that `Prep` can log in, and reports the Foundry version and the system version. |
-| `list <Actor\|Item\|JournalEntry\|Scene>` | Prints `_id`, name, type, and folder. Use `--folder NAME` or `--type TYPE` to limit the list. |
-| `schema <Actor\|Item\|JournalEntryPage\|Scene\|Level> <type>` | Prints the fields you can set. Example: `schema Item weapon`. Scenes and levels have one type: `base`. |
+| `list <Actor\|Item\|JournalEntry\|Scene>...` | Prints `_id`, name, type, and folder. One collection prints a JSON array; multiple collections print an object keyed by collection name in one session. Use `--folder NAME`, or `--type TYPE` with a single collection. |
+| `schema <Document> <type>` or `schema <Document:type>...` | Prints the fields you can set (`Actor`, `Item`, `JournalEntryPage`, `Scene`, or `Level`). Single `<Document> <type>` prints the schema object; `<Document:type>...` fetches all pairs in one session and prints `{ "Document:type": { "ok": true, "data": ... } }`. |
 | `get <file.json\|UUID>` | Prints the document from the world. A UUID has the form `Item.16CHARACTERCODE`. |
 | `check <file>...` | Checks the files. `check` does not write. |
 | `apply <file>...` | Writes the files. Use `--allow-gm` when another GM is logged in. |

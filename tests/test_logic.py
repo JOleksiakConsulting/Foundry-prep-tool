@@ -900,6 +900,12 @@ class JsAndGenerateTests(unittest.TestCase):
     def test_rules_come_from_agents(self):
         root = Path(__file__).resolve().parents[1]
         rules = logic.rules_from_agents(root / "AGENTS.md")
+        self.assertTrue(rules.startswith("- One file is one document."))
+        self.assertNotIn("prep doctor", rules)
+        self.assertNotIn("PROGRESS.md", rules)
+        self.assertNotIn("in parallel", rules)
+        self.assertNotIn("sessions.json", rules)
+        self.assertNotIn("--allow-gm", rules)
         self.assertIn("Unarmed Attack", rules)
         self.assertIn("Vehicle Frame", rules)
         messages = logic.initial_messages(
@@ -915,6 +921,220 @@ class JsAndGenerateTests(unittest.TestCase):
         self.assertIn("Unarmed Attack", messages[0]["content"])
         self.assertIn("Anna", messages[1]["content"])
         self.assertIn("strażniczka", messages[1]["content"])
+
+    def test_rules_from_agents_ignores_inline_marker_and_handles_crlf(self):
+        raw = (
+            b"# Header\r\n"
+            b"Do not cut at inline ## Rules in a sentence.\r\n"
+            b"Run prep doctor first.\r\n"
+            b"## Rules  \r\n"
+            b"- One file is one document.\r\n"
+            b"- Second rule.\r\n"
+        )
+        match = logic.RULES_HEADING_RE.search(raw.decode("utf-8"))
+        self.assertIsNotNone(match)
+        self.assertTrue(raw.decode("utf-8")[match.end() :].strip().startswith("- One file is one document."))
+        with tempfile.TemporaryDirectory() as tmp:
+            agents = Path(tmp) / "AGENTS.md"
+            agents.write_bytes(raw)
+            rules = logic.rules_from_agents(agents)
+        self.assertTrue(rules.startswith("- One file is one document."))
+        self.assertNotIn("prep doctor", rules)
+        self.assertIn("- Second rule.", rules)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agents = Path(tmp) / "AGENTS.md"
+            agents.write_text("Only inline ## Rules here.\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                logic.rules_from_agents(agents)
+
+
+class CliTargetParsingTests(unittest.TestCase):
+    def test_parse_list_targets(self):
+        self.assertEqual(logic.parse_list_targets(["Actor"], "npc"), ["Actor"])
+        self.assertEqual(
+            logic.parse_list_targets(["Actor", "Item", "JournalEntry", "Scene"], None),
+            ["Actor", "Item", "JournalEntry", "Scene"],
+        )
+        for bad_names, bad_type in (
+            ([], None),
+            (["Unknown"], None),
+            (["Actor", "Unknown"], None),
+            (["Actor", "Actor"], None),
+            (["Actor", "Item"], "npc"),
+        ):
+            with self.subTest(bad_names=bad_names, bad_type=bad_type):
+                with self.assertRaises(ValueError):
+                    logic.parse_list_targets(bad_names, bad_type)
+
+    def test_parse_schema_targets(self):
+        self.assertEqual(logic.parse_schema_targets(["Actor", "npc"]), ("single", [("Actor", "npc")]))
+        self.assertEqual(logic.parse_schema_targets(["Actor:npc"]), ("batch", [("Actor", "npc")]))
+        self.assertEqual(
+            logic.parse_schema_targets(["Actor:npc", "Item:weapon", "JournalEntryPage:text", "Scene:base", "Level:base"]),
+            (
+                "batch",
+                [
+                    ("Actor", "npc"),
+                    ("Item", "weapon"),
+                    ("JournalEntryPage", "text"),
+                    ("Scene", "base"),
+                    ("Level", "base"),
+                ],
+            ),
+        )
+        for bad_args in (
+            [],
+            ["Actor"],
+            ["Actor", "npc", "extra"],
+            ["Actor", "npc", "Item:weapon"],
+            ["Actor:"],
+            [":npc"],
+            ["Actor:npc:extra"],
+            ["Actor: npc"],
+            ["Actor", " "],
+            ["Unknown", "npc"],
+            ["Unknown:npc"],
+            ["Actor:npc", "Actor:npc"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    logic.parse_schema_targets(bad_args)
+
+
+class SessionLimitTests(unittest.TestCase):
+    def test_parse_int_setting(self):
+        self.assertEqual(logic.parse_int_setting("X", None, default=30, minimum=0), 30)
+        self.assertEqual(logic.parse_int_setting("X", "   ", default=30, minimum=0), 30)
+        self.assertEqual(logic.parse_int_setting("X", "0", default=30, minimum=0), 0)
+        self.assertEqual(logic.parse_int_setting("X", " 45 ", default=30, minimum=1), 45)
+        for raw, minimum in (("abc", 0), ("-1", 0), ("0", 1), ("3.5", 0)):
+            with self.subTest(raw=raw, minimum=minimum):
+                with self.assertRaises(ValueError):
+                    logic.parse_int_setting("X", raw, default=30, minimum=minimum)
+
+    def test_claim_session_slot_tracks_window_per_url_and_expires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            url_a = "https://MyWorld.forge-vtt.com/"
+            url_a_norm = "https://myworld.forge-vtt.com"
+            url_b = "http://127.0.0.1:30000"
+
+            self.assertEqual(
+                logic.claim_session_slot(path, url_a, max_sessions=2, window_minutes=30, now=1000.0),
+                1,
+            )
+            self.assertEqual(
+                logic.claim_session_slot(path, url_a_norm, max_sessions=2, window_minutes=30, now=1060.0),
+                2,
+            )
+            with self.assertRaises(logic.EnvError) as caught:
+                logic.claim_session_slot(path, url_a, max_sessions=2, window_minutes=30, now=1120.0)
+            self.assertIn("2 sessions in the last 30 minutes", str(caught.exception))
+            self.assertIn("Wait about 28 minutes", str(caught.exception))
+            self.assertIn("FOUNDRY_MAX_SESSIONS", str(caught.exception))
+
+            # A different Foundry URL has its own independent quota
+            self.assertEqual(
+                logic.claim_session_slot(path, url_b, max_sessions=2, window_minutes=30, now=1120.0),
+                1,
+            )
+
+            # Once the first slot ages out (>30 min), a new slot succeeds and prunes stale entries
+            self.assertEqual(
+                logic.claim_session_slot(path, url_a, max_sessions=2, window_minutes=30, now=2800.0),
+                2,
+            )
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored[url_a_norm], [1060.0, 2800.0])
+
+    def test_claim_session_slot_zero_disables_and_corrupt_file_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            self.assertEqual(
+                logic.claim_session_slot(path, "http://127.0.0.1:30000", max_sessions=0, window_minutes=30, now=100.0),
+                0,
+            )
+            self.assertFalse(path.exists())
+
+            path.write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(
+                logic.claim_session_slot(path, "http://127.0.0.1:30000", max_sessions=2, window_minutes=30, now=100.0),
+                1,
+            )
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored, {"http://127.0.0.1:30000": [100.0]})
+
+    def test_claim_session_slot_concurrent_calls_do_not_exceed_limit_or_lose_updates(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            url = "https://myworld.forge-vtt.com"
+
+            def worker(idx: int) -> bool:
+                try:
+                    logic.claim_session_slot(path, url, max_sessions=5, window_minutes=30, now=1000.0 + idx)
+                    return True
+                except logic.EnvError:
+                    return False
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                outcomes = list(pool.map(worker, range(10)))
+            self.assertEqual(outcomes.count(True), 5)
+            self.assertEqual(outcomes.count(False), 5)
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(stored[url]), 5)
+
+    def test_session_lock_oserror_raises_env_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            fake_msvcrt = mock.Mock()
+            fake_msvcrt.LK_LOCK = 1
+            fake_msvcrt.locking.side_effect = OSError("Resource deadlock avoided")
+            with (
+                mock.patch.object(logic, "fcntl", None),
+                mock.patch.object(logic, "msvcrt", fake_msvcrt),
+            ):
+                with self.assertRaises(logic.EnvError) as caught:
+                    logic.claim_session_slot(path, "http://127.0.0.1:30000", max_sessions=5, window_minutes=30, now=100.0)
+            self.assertIn("Could not lock", str(caught.exception))
+            self.assertIn("sessions.lock", str(caught.exception))
+
+    def test_active_session_lock_rejects_second_holder_and_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "active.lock"
+            first = logic.active_session_lock(lock_path)
+            second = logic.active_session_lock(lock_path)
+            first.acquire()
+            try:
+                with self.assertRaises(logic.EnvError) as caught:
+                    second.acquire()
+                self.assertIn("Another prep session is already running", str(caught.exception))
+            finally:
+                first.release()
+            second.acquire()
+            second.release()
+
+    def test_active_session_lock_windows_contention_raises_env_error(self):
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "active.lock"
+            fake_msvcrt = mock.Mock()
+            fake_msvcrt.LK_NBLCK = 2
+            fake_msvcrt.locking.side_effect = PermissionError(errno.EACCES, "Permission denied")
+            with (
+                mock.patch.object(logic, "fcntl", None),
+                mock.patch.object(logic, "msvcrt", fake_msvcrt),
+            ):
+                lock = logic.active_session_lock(lock_path)
+                with self.assertRaises(logic.EnvError) as caught:
+                    lock.acquire()
+            self.assertIn("Another prep session is already running", str(caught.exception))
 
 
 if __name__ == "__main__":
