@@ -412,8 +412,9 @@ async def apply_one(
     data = job.document["data"]
     warnings = list(extra_warnings)
     validated = await session.evaluate("VALIDATE", {"documentName": document_name, "data": data})
-    if validated.get("errors"):
-        return logic.apply_result(job.file, status="error", reason="; ".join(validated["errors"]), warnings=warnings)
+    validation_errors = logic.validation_errors(document_name, data, validated)
+    if validation_errors:
+        return logic.apply_result(job.file, status="error", reason="; ".join(validation_errors), warnings=warnings)
 
     pre_frames = None
     if document_name == "Actor" and data.get("type") == "vehicle":
@@ -555,7 +556,7 @@ async def check_in_session(session, paths: list[Path], assets_dir: Path) -> list
             "VALIDATE",
             {"documentName": document["documentName"], "data": data},
         )
-        errors = list(remote.get("errors") or [])
+        errors = logic.validation_errors(document["documentName"], data, remote)
         ok = not errors
         will_be = None
         if ok:
@@ -649,14 +650,15 @@ async def run_generate(
             local = logic.local_check_document(document, assets_dir=assets_dir, file_label=str(out))
             errors.extend(local["errors"])
             if not errors and local["document"] is not None:
+                temp_data = logic.with_temporary_ids(local["document"]["data"])
                 remote = await session.evaluate(
                     "VALIDATE",
                     {
                         "documentName": document["documentName"],
-                        "data": logic.with_temporary_ids(local["document"]["data"]),
+                        "data": temp_data,
                     },
                 )
-                errors.extend(remote.get("errors") or [])
+                errors.extend(logic.validation_errors(document["documentName"], temp_data, remote))
         if not errors:
             logic.write_json_atomic(out, document)
             log(f"Saved {out}")

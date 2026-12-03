@@ -11,7 +11,7 @@ import string
 import time
 import unicodedata
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 ID_RE = re.compile(r"^[A-Za-z0-9]{16}$")
 ALPHABET = string.ascii_letters + string.digits
@@ -609,12 +609,25 @@ def normalize_remote_path(value: str) -> str:
 
 
 def game_url(base: str, redirect: str | None) -> str:
-    target = redirect or "/game"
-    if target.startswith(("http://", "https://")):
-        return target
-    if not target.startswith("/"):
-        target = "/" + target
-    return base.rstrip("/") + target
+    target = redirect or "game"
+    return urljoin(base.rstrip("/") + "/", target)
+
+
+def validation_errors(document_name: str, data: dict, remote: dict) -> list[str]:
+    errors = list(remote.get("errors") or [])
+    doc_id = data.get("_id")
+    foreign = remote.get("foreignDocumentName")
+    if foreign and foreign != document_name:
+        message = f"{doc_id} already exists as {foreign}, but the file says {document_name}"
+        if message not in errors:
+            errors.append(message)
+    existing_type = remote.get("existingType")
+    file_type = data.get("type")
+    if remote.get("exists") and file_type and existing_type and existing_type != file_type:
+        message = f"{doc_id} already exists as {existing_type}, but the file says {file_type}"
+        if message not in errors:
+            errors.append(message)
+    return errors
 
 
 def load_upload_index(path: Path) -> dict:

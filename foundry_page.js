@@ -12,7 +12,7 @@ async ({ userName, password }) => {
   });
   const text = await r.text();
   if (!r.ok) return { ok: false, error: `Login rejected (${r.status}): ${text}` };
-  return { ok: true, redirect: JSON.parse(text).redirect ?? "/game" };
+  return { ok: true, redirect: JSON.parse(text).redirect ?? foundry.utils.getRoute("game") };
 }
 
 // @name OTHER_USERS
@@ -102,8 +102,23 @@ async ({ uuid, documentName, id }) => {
       catch (err) { errors.push(`${embeddedName} ${entry.name ?? entry._id}: ${err.message}`); }
     }
   }
-  const existing = game.collections.get(documentName).get(base._id);
-  return { errors, exists: !!existing, existingType: existing?.type ?? null };
+  let foreignDocumentName = null;
+  if (base._id) {
+    for (const name of ["Actor", "Item", "JournalEntry", "Scene"]) {
+      if (name === documentName) continue;
+      if (game.collections.get(name)?.get(base._id)) {
+        foreignDocumentName = name;
+        errors.push(`${base._id} already exists as ${name}, but the file says ${documentName}`);
+        break;
+      }
+    }
+  }
+  const existing = base._id ? game.collections.get(documentName)?.get(base._id) : null;
+  const existingType = existing?.type ?? null;
+  if (existing && base.type && existingType && existingType !== base.type) {
+    errors.push(`${base._id} already exists as ${existingType}, but the file says ${base.type}`);
+  }
+  return { errors, exists: !!existing, existingType, foreignDocumentName };
 }
 
 // @name UPSERT

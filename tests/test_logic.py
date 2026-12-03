@@ -705,6 +705,51 @@ class AssetUploadTests(unittest.TestCase):
             logic.game_url("https://h.example", "https://cdn.example/game"),
             "https://cdn.example/game",
         )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "/foundry/game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry/", "/foundry/game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "/game"),
+            "https://example.com/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", None),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry/", "sub/game"),
+            "https://example.com/foundry/sub/game",
+        )
+
+    def test_validation_errors_checks_type_mismatch_and_foreign_collection(self):
+        data = {"_id": "A" * 16, "name": "Anna", "type": "npc"}
+        self.assertEqual(
+            logic.validation_errors("Actor", data, {"errors": [], "exists": True, "existingType": "npc"}),
+            [],
+        )
+        mismatch = logic.validation_errors("Actor", data, {"errors": [], "exists": True, "existingType": "agent"})
+        self.assertEqual(mismatch, [f"{'A' * 16} already exists as agent, but the file says npc"])
+        deduped = logic.validation_errors(
+            "Actor",
+            data,
+            {"errors": [f"{'A' * 16} already exists as agent, but the file says npc"], "exists": True, "existingType": "agent"},
+        )
+        self.assertEqual(len(deduped), 1)
+        foreign = logic.validation_errors(
+            "Actor",
+            data,
+            {"errors": [], "exists": False, "existingType": None, "foreignDocumentName": "Item"},
+        )
+        self.assertEqual(foreign, [f"{'A' * 16} already exists as Item, but the file says Actor"])
 
 
 class CompareTests(unittest.TestCase):
@@ -816,6 +861,9 @@ class JsAndGenerateTests(unittest.TestCase):
         }
         self.assertTrue(expected <= set(sections))
         self.assertIn('action: "join"', sections["LOGIN"])
+        self.assertIn('getRoute("game")', sections["LOGIN"])
+        self.assertIn("foreignDocumentName", sections["VALIDATE"])
+        self.assertIn("existingType !== base.type", sections["VALIDATE"])
         self.assertIn("keepId: true", sections["UPSERT"])
         self.assertIn("debug-fail-after", sections["UPSERT"])
         self.assertNotIn("@name AGENT_STATE", sections["UPSERT"])

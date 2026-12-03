@@ -586,6 +586,86 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(results[0]["missingIds"], ["data"])
         self.assertIsNone(results[0]["willBe"])
 
+    def test_check_and_apply_reject_type_mismatch_and_foreign_id_before_upsert(self):
+        world = FoundryStandIn()
+        actor_id = "ExistingAgent001"
+        item_id = "ExistingItem0001"
+        world.docs["Actor"][actor_id] = {"_id": actor_id, "name": "Agent", "type": "agent"}
+        world.docs["Item"][item_id] = {"_id": item_id, "name": "Knife", "type": "weapon"}
+
+        type_clash_doc = {"documentName": "Actor", "data": {"_id": actor_id, "name": "Agent", "type": "npc"}}
+        foreign_clash_doc = {"documentName": "Actor", "data": {"_id": item_id, "name": "Car", "type": "vehicle"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            type_path = root / "type-clash.json"
+            foreign_path = root / "foreign-clash.json"
+            type_path.write_text(json.dumps(type_clash_doc) + "\n", encoding="utf-8")
+            foreign_path.write_text(json.dumps(foreign_clash_doc) + "\n", encoding="utf-8")
+
+            check_session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+            checked = run(prep.check_in_session(check_session, [type_path, foreign_path], assets_dir=root))
+
+        self.assertFalse(checked[0]["ok"])
+        self.assertIsNone(checked[0]["willBe"])
+        self.assertTrue(any("already exists as agent, but the file says npc" in err for err in checked[0]["errors"]))
+
+        self.assertFalse(checked[1]["ok"])
+        self.assertIsNone(checked[1]["willBe"])
+        self.assertTrue(any("already exists as Item, but the file says Actor" in err for err in checked[1]["errors"]))
+
+        apply_session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+        jobs = [
+            prep.ApplyJob(file="type-clash.json", document=type_clash_doc),
+            prep.ApplyJob(file="foreign-clash.json", document=foreign_clash_doc),
+        ]
+        applied = run(
+            prep.apply_in_session(
+                apply_session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )
+        self.assertEqual([r["status"] for r in applied], ["error", "error"])
+        self.assertEqual([r["steps"] for r in applied], [[], []])
+        self.assertIn("already exists as agent, but the file says npc", applied[0]["reason"])
+        self.assertIn("already exists as Item, but the file says Actor", applied[1]["reason"])
+        called_names = [name for name, _arg in apply_session.calls]
+        self.assertNotIn("UPSERT", called_names)
+        self.assertNotIn("WORLD_FRAMES", called_names)
+
+    def test_check_and_apply_reject_existing_type_mismatch_even_when_validate_errors_empty(self):
+        doc_id = "TypeMismatch0001"
+        doc = {"documentName": "Actor", "data": {"_id": doc_id, "name": "Anna", "type": "npc"}}
+
+        def handler(name, arg, _calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": True, "existingType": "agent"}
+            raise AssertionError(f"Unexpected call after type mismatch: {name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mismatch.json"
+            path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+            checked = run(prep.check_in_session(ScriptedSession(handler), [path], assets_dir=Path(tmp)))
+        self.assertFalse(checked[0]["ok"])
+        self.assertIsNone(checked[0]["willBe"])
+        self.assertIn(f"{doc_id} already exists as agent, but the file says npc", checked[0]["errors"])
+
+        applied = run(
+            prep.apply_in_session(
+                ScriptedSession(handler),
+                [prep.ApplyJob(file="mismatch.json", document=doc)],
+                allow_gm=False,
+                fail_after=None,
+                poll_timeout=0,
+                poll_interval=0,
+                settle_seconds=0,
+            )
+        )
+        self.assertEqual(applied[0]["status"], "error")
+        self.assertEqual(applied[0]["steps"], [])
+        self.assertIn(f"{doc_id} already exists as agent, but the file says npc", applied[0]["reason"])
+
     def test_check_ok_with_missing_ids_keeps_checksum_and_will_create(self):
         def handler(name, arg, _calls):
             if name == "VALIDATE":
@@ -1312,8 +1392,24 @@ class FoundryStandIn:
                 errors.append(
                     f"{embedded_name} {entry.get('name')}: unknown type {entry['type']}. Available: {', '.join(embedded_types)}"
                 )
-        existing = self.docs[document_name].get(data.get("_id"))
-        return {"errors": errors, "exists": existing is not None, "existingType": (existing or {}).get("type")}
+        doc_id = data.get("_id")
+        foreign_document_name = None
+        if doc_id:
+            for name, coll in self.docs.items():
+                if name != document_name and doc_id in coll:
+                    foreign_document_name = name
+                    errors.append(f"{doc_id} already exists as {name}, but the file says {document_name}")
+                    break
+        existing = self.docs[document_name].get(doc_id) if doc_id else None
+        existing_type = (existing or {}).get("type")
+        if existing is not None and data.get("type") and existing_type and existing_type != data["type"]:
+            errors.append(f"{doc_id} already exists as {existing_type}, but the file says {data['type']}")
+        return {
+            "errors": errors,
+            "exists": existing is not None,
+            "existingType": existing_type,
+            "foreignDocumentName": foreign_document_name,
+        }
 
     def js_upsert(self, arg):
         document_name = arg["documentName"]
