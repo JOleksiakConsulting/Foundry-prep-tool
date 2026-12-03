@@ -525,12 +525,9 @@ async def apply_in_session(
             if job.file in done:
                 continue
             results.append(logic.apply_result(job.file, status="error", reason=str(exc), warnings=warnings))
-        if not wrote:
-            error = logic.EnvError(str(exc), results)
-            raise error from exc
-    finally:
-        if settle_seconds and wrote:
-            await asyncio.sleep(settle_seconds)
+        raise logic.EnvError(str(exc), results) from exc
+    if settle_seconds and wrote:
+        await asyncio.sleep(settle_seconds)
     return results
 
 
@@ -1211,15 +1208,21 @@ async def _command_apply(settings: Settings, files: list[str], allow_gm: bool, f
         async with FoundrySession("apply", settings) as session:
             await guard_session(session, allow_gm)
             await publish_assets(session, assets, project_root() / "artifacts" / "asset-index.json")
-            applied = await apply_in_session(
-                session,
-                jobs,
-                allow_gm=allow_gm,
-                fail_after=fail_after,
-                poll_timeout=15,
-                poll_interval=0.25,
-                settle_seconds=1,
-            )
+            try:
+                applied = await apply_in_session(
+                    session,
+                    jobs,
+                    allow_gm=allow_gm,
+                    fail_after=fail_after,
+                    poll_timeout=15,
+                    poll_interval=0.25,
+                    settle_seconds=1,
+                )
+            except logic.EnvError as exc:
+                by_file = {item["file"]: item for item in exc.results}
+                if all(job.file in by_file for job in jobs):
+                    exc.results = [item.early or by_file[item.file] for item in prepared]
+                raise
         results_by_file = {item["file"]: item for item in applied}
     exit_code = 0
     for item in prepared:

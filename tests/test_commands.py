@@ -1066,6 +1066,104 @@ class CliTests(unittest.TestCase):
             self.assertLess(call_names.index("LIST_REMOTE"), call_names.index("UPLOAD_ASSET"))
             self.assertTrue((root / "artifacts" / "asset-index.json").is_file())
 
+    def test_apply_mid_batch_session_crash_raises_enverror_skips_sleep_and_merges_early_results(self):
+        seen_exit: list[type | None] = []
+
+        class RecordingContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                seen_exit.append(exc_type)
+                return False
+
+        world = FoundryStandIn()
+
+        def handler(name, arg, _calls):
+            if name == "VALIDATE" and arg["data"]["_id"] == "SecondCrash00001":
+                raise RuntimeError("Target page closed")
+            return world.dispatch(name, arg)
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            early_bad = root / "01-bad.json"
+            first_ok = root / "02-first.json"
+            second_crash = root / "03-second.json"
+            third_skipped = root / "04-third.json"
+            early_bad.write_text("{", encoding="utf-8")
+            first_ok.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "FirstOkItem00001", "name": "One", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            second_crash.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "SecondCrash00001", "name": "Two", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            third_skipped.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "ThirdAfter000001", "name": "Three", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(handler)
+            sleep_mock = mock.AsyncMock()
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "load_settings", return_value=settings),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: RecordingContext(session)),
+                mock.patch.object(prep.asyncio, "sleep", new=sleep_mock),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = prep.main(["apply", str(early_bad), str(first_ok), str(second_crash), str(third_skipped)])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(seen_exit, [logic.EnvError])
+        sleep_mock.assert_not_awaited()
+        self.assertIn("Target page closed", stderr.getvalue())
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual([Path(item["file"]).name for item in lines], ["01-bad.json", "02-first.json", "03-second.json", "04-third.json"])
+        self.assertEqual([item["status"] for item in lines], ["error", "ok", "error", "error"])
+        self.assertIn("Invalid JSON", lines[0]["reason"])
+        self.assertIn("Target page closed", lines[2]["reason"])
+        self.assertIn("Target page closed", lines[3]["reason"])
+
+    def test_apply_guard_error_with_mixed_batch_keeps_empty_enverror_results(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            early_bad = root / "bad.json"
+            valid_doc = root / "ok.json"
+            early_bad.write_text("{", encoding="utf-8")
+            valid_doc.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "MixedGuard000001", "name": "One", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(lambda name, _arg, _calls: [{"name": "Ewa", "isGM": False}] if name == "OTHER_USERS" else None)
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+            ):
+                with self.assertRaises(logic.EnvError) as caught:
+                    run(prep._command_apply(settings, [str(early_bad), str(valid_doc)], True, None))
+        self.assertEqual(caught.exception.results, [])
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
+
     def test_help_lists_commands(self):
         proc = run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
