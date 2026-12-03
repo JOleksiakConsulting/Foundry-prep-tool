@@ -118,7 +118,7 @@ LLM_MODEL=gemma4
 LLM_API_KEY=
 ```
 
-Any server that speaks this API is fine: llama.cpp, Ollama (`http://127.0.0.1:11434/v1`), LM Studio, and others. `LLM_MODEL` is the name that server expects.
+Any server that speaks this API is fine: llama.cpp, Ollama (`http://127.0.0.1:11434/v1`), LM Studio, and others. `LLM_MODEL` is the name that server expects. Consider whether your local LLM should have thinking turned off, e.g. in llama.cpp `--reasoning-budget 0`.
 
 A remote server works the same way. For [OpenRouter](https://openrouter.ai/):
 

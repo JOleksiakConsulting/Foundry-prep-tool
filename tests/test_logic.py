@@ -788,13 +788,19 @@ class JsAndGenerateTests(unittest.TestCase):
         self.assertEqual(doc, original)
         self.assertTrue(logic.is_valid_id(filled["_id"]))
 
-    def test_chat_body_disables_thinking(self):
+    def test_chat_body_uses_standard_openai_fields(self):
         body = logic.build_chat_body("gemma4", [{"role": "user", "content": "x"}])
-        self.assertEqual(body["temperature"], 0.4)
-        self.assertEqual(body["max_tokens"], 4000)
-        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertEqual(body["response_format"], {"type": "json_object"})
-        self.assertEqual(body["model"], "gemma4")
+        self.assertEqual(
+            body,
+            {
+                "model": "gemma4",
+                "messages": [{"role": "user", "content": "x"}],
+                "temperature": 0.4,
+                "max_tokens": 4000,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        self.assertNotIn("chat_template_kwargs", body)
 
     def test_extract_json_from_fence(self):
         parsed = logic.extract_json_object('```json\n{"documentName": "Actor"}\n```')

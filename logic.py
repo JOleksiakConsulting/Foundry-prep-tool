@@ -674,7 +674,6 @@ def build_chat_body(model: str, messages: list[dict]) -> dict:
         "messages": messages,
         "temperature": 0.4,
         "max_tokens": 4000,
-        "chat_template_kwargs": {"enable_thinking": False},
         "response_format": {"type": "json_object"},
     }
 

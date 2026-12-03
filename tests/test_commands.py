@@ -681,7 +681,7 @@ class GenerateTests(unittest.TestCase):
         def post(body, url, api_key):
             posts["n"] += 1
             self.assertEqual(body["temperature"], 0.4)
-            self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
+            self.assertNotIn("chat_template_kwargs", body)
             self.assertEqual(api_key, "sekret")
             if posts["n"] == 1:
                 return '{"documentName": "Actor", "data": {"name": "Anna", "type": "npc", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}'
