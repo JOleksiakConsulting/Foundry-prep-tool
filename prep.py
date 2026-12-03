@@ -485,6 +485,11 @@ async def apply_one(
     )
 
 
+async def guard_session(session, allow_gm: bool) -> list[str]:
+    users = await session.evaluate("OTHER_USERS")
+    return logic.guard_from_users(users, allow_gm)
+
+
 async def apply_in_session(
     session,
     jobs: list[ApplyJob],
@@ -495,8 +500,7 @@ async def apply_in_session(
     poll_interval: float,
     settle_seconds: float,
 ) -> list[dict]:
-    users = await session.evaluate("OTHER_USERS")
-    warnings = logic.guard_from_users(users, allow_gm)
+    warnings = await guard_session(session, allow_gm)
     results: list[dict] = []
     wrote = False
     try:
@@ -724,6 +728,7 @@ async def smoke_in_session(
     poll_timeout: float = 15.0,
     poll_interval: float = 0.25,
 ) -> dict:
+    await guard_session(session, allow_gm)
     work_dir.mkdir(parents=True, exist_ok=True)
     assets = work_dir / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -1202,6 +1207,7 @@ async def _command_apply(settings: Settings, files: list[str], allow_gm: bool, f
     results_by_file: dict[str, dict] = {}
     if jobs:
         async with FoundrySession("apply", settings) as session:
+            await guard_session(session, allow_gm)
             await publish_assets(session, assets, project_root() / "artifacts" / "asset-index.json")
             applied = await apply_in_session(
                 session,

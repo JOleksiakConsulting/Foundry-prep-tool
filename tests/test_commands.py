@@ -878,6 +878,114 @@ class CliTests(unittest.TestCase):
                     prepare.assert_not_called()
                     self.assertEqual(document.read_bytes(), original)
 
+    def test_apply_blocks_before_uploading_assets_when_other_users_active(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        cases = [
+            ([{"name": "Ewa", "isGM": False}], True, "Players are logged in: Ewa"),
+            ([{"name": "Mistrz", "isGM": True}], False, "Another GM is logged in: Mistrz"),
+        ]
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        for users, allow_gm, expected_message in cases:
+            with self.subTest(users=users, allow_gm=allow_gm), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                assets = root / "content" / "assets"
+                assets.mkdir(parents=True)
+                (assets / "portret.png").write_bytes(b"png")
+                document = root / "npc.json"
+                document.write_text(
+                    json.dumps(
+                        {
+                            "documentName": "Actor",
+                            "data": {
+                                "_id": "GuardApply000001",
+                                "name": "Guard",
+                                "type": "npc",
+                                "img": "prep/portret.png",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                def handler(name, _arg, _calls, active_users=users):
+                    if name == "OTHER_USERS":
+                        return list(active_users)
+                    raise AssertionError(f"Unexpected call after blocked guard: {name}")
+
+                session = ScriptedSession(handler)
+                with (
+                    mock.patch.object(prep, "project_root", return_value=root),
+                    mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                ):
+                    with self.assertRaises(logic.EnvError) as caught:
+                        run(prep._command_apply(settings, [str(document)], allow_gm, None))
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertEqual(session.calls, [("OTHER_USERS", None)])
+                self.assertFalse((root / "artifacts" / "asset-index.json").exists())
+
+    def test_apply_with_allow_gm_checks_users_before_uploading_assets_and_warns(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        world = FoundryStandIn()
+        world.users = [{"name": "Mistrz", "isGM": True}]
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "content" / "assets"
+            assets.mkdir(parents=True)
+            (assets / "portret.png").write_bytes(b"png")
+            document = root / "npc.json"
+            document.write_text(
+                json.dumps(
+                    {
+                        "documentName": "Actor",
+                        "data": {
+                            "_id": "GuardApply000002",
+                            "name": "Guard",
+                            "type": "npc",
+                            "img": "prep/portret.png",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                mock.patch.object(prep.asyncio, "sleep", new=mock.AsyncMock()),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = run(prep._command_apply(settings, [str(document)], True, None))
+            self.assertEqual(code, 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(result["status"], "ok")
+            self.assertIn("otherGmActive: Mistrz", result["warnings"])
+            call_names = [name for name, _arg in session.calls]
+            self.assertEqual(call_names[0], "OTHER_USERS")
+            self.assertLess(call_names.index("OTHER_USERS"), call_names.index("LIST_REMOTE"))
+            self.assertLess(call_names.index("LIST_REMOTE"), call_names.index("UPLOAD_ASSET"))
+            self.assertTrue((root / "artifacts" / "asset-index.json").is_file())
+
     def test_help_lists_commands(self):
         proc = run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1115,6 +1223,47 @@ class SmokeFlowTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["results"][-1]["title"], "aborted")
         self.assertEqual(world.docs["Actor"], {})
+
+    def test_smoke_blocks_before_uploading_assets_or_cleanup_when_other_users_active(self):
+        cases = [
+            ([{"name": "Ewa", "isGM": False}], True, "Players are logged in: Ewa"),
+            ([{"name": "Mistrz", "isGM": True}], False, "Another GM is logged in: Mistrz"),
+        ]
+        settings = prep.Settings(
+            url="http://127.0.0.1:30000",
+            user="Prep",
+            password="x",
+            llm_url=None,
+            llm_model=None,
+            llm_api_key=None,
+        )
+        for users, allow_gm, expected_message in cases:
+            with self.subTest(users=users, allow_gm=allow_gm), tempfile.TemporaryDirectory() as tmp:
+                work_dir = Path(tmp) / "work"
+
+                def handler(name, _arg, _calls, active_users=users):
+                    if name == "OTHER_USERS":
+                        return list(active_users)
+                    raise AssertionError(f"Unexpected call after blocked guard: {name}")
+
+                session = ScriptedSession(handler)
+                with self.assertRaises(logic.EnvError) as caught:
+                    run(
+                        prep.smoke_in_session(
+                            session,
+                            settings,
+                            keep=False,
+                            allow_gm=allow_gm,
+                            png_path=ROOT / "examples" / "assets" / "smoke.png",
+                            work_dir=work_dir,
+                            settle_seconds=0,
+                            poll_timeout=0,
+                            poll_interval=0,
+                        )
+                    )
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertEqual(session.calls, [("OTHER_USERS", None)])
+                self.assertFalse(work_dir.exists())
 
 
 class FoundryStandIn:
