@@ -109,8 +109,13 @@ def configure_stdio(stdout=None, stderr=None) -> None:
     for stream in (out, err):
         if stream is not None and hasattr(stream, "reconfigure"):
             # encoding= alone resets errors to "strict"; keep the current mode
-            # (stderr defaults to "backslashreplace").
-            stream.reconfigure(encoding="utf-8", errors=getattr(stream, "errors", None) or "strict")
+            # (stderr defaults to "backslashreplace"). newline="\n" stops the
+            # Windows wrapper from turning those LF writes into CRLF.
+            stream.reconfigure(
+                encoding="utf-8",
+                errors=getattr(stream, "errors", None) or "strict",
+                newline="\n",
+            )
 
 
 def expand_file_args(files: list[str]) -> list[Path]:
