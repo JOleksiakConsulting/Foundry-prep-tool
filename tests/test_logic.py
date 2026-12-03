@@ -260,6 +260,7 @@ class LocalCheckTests(unittest.TestCase):
     def test_windows_incompatible_asset_names_are_rejected_before_disk_lookup(self):
         names = [
             "CON.png", "aux.jpg", "NUL", "PRN.tar.png", "COM1.png", "lpt9.jpg",
+            "CONIN$", "conout$", "conin$.png", "CONOUT$.jpg",
             "COM¹.png", "LPT².jpg", "CON .png", "map.png.", "map.png ",
             *[f"map{char}.png" for char in '<>:"|?*\x00\x1f'],
         ]
@@ -285,6 +286,17 @@ class LocalCheckTests(unittest.TestCase):
                     doc["data"]["img"] = f"prep/{folder.name}/{name}"
                     result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
                     self.assertTrue(result["ok"], result["errors"])
+
+    def test_asset_name_length_limit_uses_utf16_code_units(self):
+        for name in ("a" * 255, "ż" * 255, "😀" * 127 + "a"):
+            with self.subTest(name=name):
+                self.assertTrue(logic.is_windows_compatible_name(name))
+        for name in ("a" * 256, "ż" * 256, "😀" * 128):
+            with self.subTest(name=name):
+                self.assertFalse(logic.is_windows_compatible_name(name))
+                with tempfile.TemporaryDirectory() as tmp:
+                    _path, error = logic.check_prep_ref(Path(tmp), f"prep/{name}")
+                    self.assertIn("not compatible with Windows", error)
 
 
 def png_bytes(width: int, height: int) -> bytes:
@@ -488,6 +500,79 @@ class IdAssignmentTests(unittest.TestCase):
             self.assertEqual(sleeps, [0.05, 0.1, 0.2, 0.4, 0.8])
             self.assertAlmostEqual(sum(sleeps), 1.55)
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class AssetPathTests(unittest.TestCase):
+    def test_missing_assets_are_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(logic.asset_path_errors(Path(tmp) / "missing"), [])
+
+    def test_nested_polish_names_hidden_files_and_windows_metadata_are_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            nested = assets / "Załączniki Łukasza" / ".hidden"
+            nested.mkdir(parents=True)
+            for name in ("Żółta mapa.png", "Thumbs.db", "desktop.ini", ".DS_Store"):
+                (nested / name).write_bytes(b"data")
+            self.assertEqual(logic.asset_path_errors(assets), [])
+
+    def test_invalid_unreferenced_files_and_empty_directories_block_upload(self):
+        for relative, directory in (("CON.png", False), (".hidden/Icon\r", False), ("map?", True)):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp)
+                path = assets / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if directory:
+                        path.mkdir()
+                    else:
+                        path.write_bytes(b"data")
+                except OSError as exc:
+                    self.skipTest(f"Filesystem cannot create fixture: {exc}")
+                if path.name not in os.listdir(path.parent):
+                    self.skipTest("Filesystem did not preserve the fixture name")
+                errors = logic.asset_path_errors(assets)
+                self.assertTrue(any("not compatible with Windows" in error for error in errors), errors)
+                self.assertTrue(any(repr(relative) in error for error in errors), errors)
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
+                self.assertTrue(path.exists())
+
+    def test_real_case_and_unicode_collisions_when_filesystem_supports_them(self):
+        cases = (("map.png", "Map.png", False), ("Map", "map", True), ("é.png", "e\u0301.png", False))
+        for first, second, directory in cases:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp)
+                try:
+                    if directory:
+                        (assets / first).mkdir()
+                        (assets / second).mkdir(exist_ok=True)
+                        (assets / first / "a.png").write_bytes(b"a")
+                        (assets / second / "b.png").write_bytes(b"b")
+                    else:
+                        (assets / first).write_bytes(b"a")
+                        (assets / second).write_bytes(b"b")
+                except OSError as exc:
+                    self.skipTest(f"Filesystem cannot create fixture: {exc}")
+                if not {first, second} <= set(os.listdir(assets)):
+                    self.skipTest("Filesystem merged or normalized the fixture names")
+                errors = logic.asset_path_errors(assets)
+                self.assertTrue(any("collide" in error for error in errors), errors)
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
+
+    def test_collision_rules_on_a_simulated_case_sensitive_tree(self):
+        # Exercise the rules even on filesystems that cannot retain these pairs.
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            paths = [assets / name for name in ("Map", "Map/a.png", "map", "map/b.png", "é.png", "e\u0301.png")]
+            with mock.patch.object(Path, "rglob", return_value=paths):
+                errors = logic.asset_path_errors(assets)
+                self.assertEqual(len(errors), 2, errors)
+                self.assertTrue(all("collide" in error for error in errors))
+                self.assertTrue(any("'Map'" in error and "'map'" in error for error in errors))
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
 
 
 class AssetUploadTests(unittest.TestCase):

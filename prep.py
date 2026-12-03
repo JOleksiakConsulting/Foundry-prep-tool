@@ -1169,6 +1169,11 @@ async def _command_get(settings: Settings, target: str) -> int:
 async def _command_check(settings: Settings, files: list[str]) -> int:
     paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
+    asset_errors = logic.asset_path_errors(assets)
+    if asset_errors:
+        for path in paths:
+            emit(logic.check_result(display_path(path), ok=False, errors=asset_errors, missing_ids=[], will_be=None))
+        return 1
     if not any(logic.local_check(path, assets)["ok"] for path in paths):
         results = await check_in_session(_NullSession(), paths, assets)
     else:
@@ -1187,6 +1192,11 @@ class _NullSession:
 async def _command_apply(settings: Settings, files: list[str], allow_gm: bool, fail_after: str | None) -> int:
     paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
+    asset_errors = logic.asset_path_errors(assets)
+    if asset_errors:
+        for path in paths:
+            emit(logic.apply_result(display_path(path), status="error", reason="; ".join(asset_errors)))
+        return 1
     prepared = prepare_apply_paths(paths, assets)
     jobs = [ApplyJob(item.file, item.document) for item in prepared if item.document is not None]
     results_by_file: dict[str, dict] = {}

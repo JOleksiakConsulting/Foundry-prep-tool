@@ -788,6 +788,18 @@ class GenerateTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
+    def test_invalid_asset_tree_stops_before_any_remote_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            session = ScriptedSession(lambda *_args: self.fail("No remote call should occur"))
+            with mock.patch("logic.asset_path_errors", return_value=["Invalid asset path: CON.png"]):
+                with self.assertRaises(logic.EnvError):
+                    run(prep.publish_assets(session, assets, root / "index.json"))
+            self.assertEqual(session.calls, [])
+            self.assertFalse((root / "index.json").exists())
+
     def test_publish_uploads_then_skips_the_same_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -832,6 +844,40 @@ class PublishTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_asset_errors_stop_check_and_apply_before_browser_or_id_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            document = root / "npc.json"
+            document.write_text('{"documentName":"Actor","data":{"name":"Guard","type":"npc"}}', encoding="utf-8")
+            original = document.read_bytes()
+            errors = ["Invalid asset path: CON.png"]
+            settings = prep.Settings("http://127.0.0.1:9", "Prep", "", None, None, None)
+            for command in ("check", "apply"):
+                with (
+                    self.subTest(command=command),
+                    mock.patch.object(prep, "project_root", return_value=root),
+                    mock.patch("logic.asset_path_errors", return_value=errors) as scan,
+                    mock.patch.object(prep, "FoundrySession") as browser,
+                    mock.patch.object(prep, "prepare_apply_paths") as prepare,
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                ):
+                    if command == "check":
+                        code = run(prep._command_check(settings, [str(document)]))
+                    else:
+                        code = run(prep._command_apply(settings, [str(document)], False, None))
+                    self.assertEqual(code, 1)
+                    result = json.loads(stdout.getvalue())
+                    if command == "check":
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["errors"], errors)
+                    else:
+                        self.assertEqual(result["status"], "error")
+                        self.assertIn(errors[0], result["reason"])
+                    scan.assert_called_once_with(root / "content" / "assets")
+                    browser.assert_not_called()
+                    prepare.assert_not_called()
+                    self.assertEqual(document.read_bytes(), original)
+
     def test_help_lists_commands(self):
         proc = run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)

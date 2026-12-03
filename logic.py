@@ -24,7 +24,7 @@ SYSTEM_ITEM_NAMES = {"Unarmed Attack", "Vehicle Frame"}
 HTML_SUFFIXES = (".notes", ".description", ".handlerNotes", ".text.content")
 SECTION_RE = re.compile(r"^// @name ([A-Z0-9_]+)\s*$", re.MULTILINE)
 IGNORED_ASSET_FILES = {"thumbs.db", "desktop.ini"}
-WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"
 }
 
@@ -339,10 +339,36 @@ def _iter_non_prep_image_fields(data: dict):
 
 def is_windows_compatible_name(name: str) -> bool:
     return (
-        not name.endswith((".", " "))
+        # Windows counts UTF-16 code units, not Python Unicode characters.
+        0 < len(name.encode("utf-16-le", errors="surrogatepass")) // 2 <= 255
+        and not name.endswith((".", " "))
         and not any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)
         and name.partition(".")[0].rstrip(" ").upper() not in WINDOWS_RESERVED_NAMES
     )
+
+
+def asset_path_errors(assets_dir: Path) -> list[str]:
+    if not assets_dir.is_dir():
+        return []
+    errors = []
+    seen_paths: dict[str, Path] = {}
+    for path in sorted(assets_dir.rglob("*")):
+        relative = path.relative_to(assets_dir)
+        if not is_windows_compatible_name(path.name):
+            errors.append(
+                f"Asset path {relative.as_posix()!r} is not compatible with Windows "
+                "(reserved name, forbidden character, trailing dot/space, or more than 255 UTF-16 code units). "
+                "Rename the file or folder and update any JSON references."
+            )
+        key = unicodedata.normalize("NFC", relative.as_posix()).casefold()
+        if key in seen_paths:
+            errors.append(
+                f"Asset paths {seen_paths[key].as_posix()!r} and {relative.as_posix()!r} "
+                "collide after Unicode NFC normalization and case folding. Rename one of them."
+            )
+        else:
+            seen_paths[key] = relative
+    return errors
 
 
 def check_prep_ref(assets_dir: Path, ref: str) -> tuple[Path | None, str | None]:
@@ -478,8 +504,10 @@ def write_json_atomic(path: Path, document: dict, *, retries: int = 6, retry_del
 def asset_files(assets_dir: Path) -> list[dict]:
     if not assets_dir.is_dir():
         return []
+    errors = asset_path_errors(assets_dir)
+    if errors:
+        raise EnvError("\n".join(errors))
     files = []
-    seen_paths: dict[str, Path] = {}
     for src in assets_dir.rglob("*"):
         relative_path = src.relative_to(assets_dir)
         if (
@@ -492,12 +520,6 @@ def asset_files(assets_dir: Path) -> list[dict]:
         relative = "/".join(nfc_parts)
         parent = "/".join(nfc_parts[:-1])
         remote_path = f"prep/{relative}"
-        if remote_path in seen_paths:
-            raise EnvError(
-                f"Two files in content/assets map to the same NFC path {remote_path}: "
-                f"{seen_paths[remote_path]} and {src}"
-            )
-        seen_paths[remote_path] = src
         stat = src.stat()
         files.append(
             {

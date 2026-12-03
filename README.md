@@ -151,7 +151,9 @@ A scene file holds only the background. Put one level in `levels`. `apply` reads
 
 Put images in `content/assets/`. `apply` uploads the images to the `prep/` folder in the world data. In JSON, start the path with `prep/`. The file `content/assets/handouts/list.jpg` is `"src": "prep/handouts/list.jpg"`. If that file is already on the server and the local file is not changed, `apply` does not upload it again.
 
-Names in `prep/` references must be compatible with Windows on every operating system: no reserved names such as `CON.png`, forbidden characters such as `?` or `*`, or trailing dots or spaces. Polish letters and spaces within names are allowed. If validation rejects a name, rename the file or folder and update its JSON reference.
+`check` and `apply` validate names throughout `content/assets/` before opening the browser or writing IDs. This includes unused files, hidden files, and empty folders. Names must be compatible with Windows on every operating system: no reserved names such as `CON.png`, forbidden characters such as `?` or `*`, trailing dots or spaces, or components longer than 255 UTF-16 code units. Paths must not collide after Unicode NFC normalization and case folding (for example, `Map/` and `map/`). Polish letters and spaces within names are allowed. A missing assets directory is fine.
+
+Upload repeats this check before sending any files, including entries it normally skips. If validation fails, rename the file or folder and update any JSON references; the tool does not rename or silently skip invalid assets. These checks cover asset names, not other Foundry world data or total path-length limits at the destination.
 
 ```bash
 uv run prep check content/actors/night-guard.json
