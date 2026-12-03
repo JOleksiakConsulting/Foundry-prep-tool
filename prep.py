@@ -36,6 +36,8 @@ class Settings:
     llm_url: str | None
     llm_model: str | None
     llm_api_key: str | None
+    max_sessions: int = logic.DEFAULT_MAX_SESSIONS
+    session_window_minutes: int = logic.DEFAULT_SESSION_WINDOW_MINUTES
 
 
 @dataclass
@@ -150,6 +152,21 @@ def load_settings() -> Settings:
     url = os.environ.get("FOUNDRY_URL", "http://127.0.0.1:30000").rstrip("/")
     user = os.environ.get("FOUNDRY_USER", "Prep")
     password = os.environ.get("FOUNDRY_PASSWORD", "")
+    try:
+        max_sessions = logic.parse_int_setting(
+            "FOUNDRY_MAX_SESSIONS",
+            os.environ.get("FOUNDRY_MAX_SESSIONS"),
+            default=logic.DEFAULT_MAX_SESSIONS,
+            minimum=0,
+        )
+        session_window_minutes = logic.parse_int_setting(
+            "FOUNDRY_SESSION_WINDOW_MINUTES",
+            os.environ.get("FOUNDRY_SESSION_WINDOW_MINUTES"),
+            default=logic.DEFAULT_SESSION_WINDOW_MINUTES,
+            minimum=1,
+        )
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
     return Settings(
         url=url,
         user=user,
@@ -157,6 +174,8 @@ def load_settings() -> Settings:
         llm_url=os.environ.get("LLM_URL") or None,
         llm_model=os.environ.get("LLM_MODEL") or None,
         llm_api_key=os.environ.get("LLM_API_KEY") or None,
+        max_sessions=max_sessions,
+        session_window_minutes=session_window_minutes,
     )
 
 
@@ -183,16 +202,33 @@ class FoundrySession:
         self.browser = None
         self.context = None
         self._playwright = None
+        self._session_lock: logic.FileLock | None = None
         self.js = logic.load_js(resource_path("foundry_page.js"))
         self.started = time.monotonic()
         self.startup_seconds = None
 
     async def __aenter__(self):
+        lock = logic.active_session_lock(project_root() / "artifacts" / "active.lock")
+        lock.acquire()
+        self._session_lock = lock
+        try:
+            logic.claim_session_slot(
+                project_root() / "artifacts" / "sessions.json",
+                self.settings.url,
+                max_sessions=self.settings.max_sessions,
+                window_minutes=self.settings.session_window_minutes,
+            )
+        except BaseException:
+            self._release_lock()
+            raise
         try:
             await self._start()
             await self._login()
         except Exception as exc:
             await self._capture(exc)
+            raise
+        except BaseException:
+            await self.close()
             raise
         return self
 
@@ -313,16 +349,24 @@ class FoundrySession:
                 log_path.write_text("\n".join(self.console) + "\n", encoding="utf-8", newline="\n")
         return paths
 
+    def _release_lock(self) -> None:
+        if self._session_lock is not None:
+            self._session_lock.release()
+            self._session_lock = None
+
     async def close(self) -> None:
-        if self.context is not None:
-            await self.context.close()
-            self.context = None
-        if self.browser is not None:
-            await self.browser.close()
-            self.browser = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        try:
+            if self.context is not None:
+                await self.context.close()
+                self.context = None
+            if self.browser is not None:
+                await self.browser.close()
+                self.browser = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
+        finally:
+            self._release_lock()
         import gc
 
         gc.collect()
@@ -1067,12 +1111,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", help="Check the world, the user, and the console")
 
-    schema = sub.add_parser("schema", help="Show the default data of a document type")
-    schema.add_argument("document_name", choices=["Actor", "Item", "JournalEntryPage", "Scene", "Level"])
-    schema.add_argument("type_name")
+    schema = sub.add_parser("schema", help="Show the default data of one or more document types")
+    schema.add_argument("targets", nargs="+", help="Either <Document> <type> or one or more <Document:type> pairs")
 
     listing = sub.add_parser("list", help="List documents in the world")
-    listing.add_argument("document_name", choices=list(logic.DOCUMENT_NAMES))
+    listing.add_argument("document_names", nargs="+", help="One or more of: Actor, Item, JournalEntry, Scene")
     listing.add_argument("--folder", default=None)
     listing.add_argument("--type", dest="type_name", default=None)
 
@@ -1130,22 +1173,59 @@ async def _command_doctor(settings: Settings) -> int:
     return 0
 
 
-async def _command_schema(settings: Settings, document_name: str, type_name: str) -> int:
+async def _command_schema(settings: Settings, raw_targets: list[str]) -> int:
+    try:
+        mode, targets = logic.parse_schema_targets(raw_targets)
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
+    if mode == "single":
+        document_name, type_name = targets[0]
+        async with FoundrySession("schema", settings) as session:
+            result = await session.evaluate("SCHEMA", {"documentName": document_name, "type": type_name})
+        if result.get("error"):
+            raise UserError(result["error"])
+        print(json.dumps(result["data"], ensure_ascii=False, indent=2))
+        return 0
+    payload: dict[str, dict] = {}
+    all_ok = True
     async with FoundrySession("schema", settings) as session:
-        result = await session.evaluate("SCHEMA", {"documentName": document_name, "type": type_name})
-    if result.get("error"):
-        raise UserError(result["error"])
-    print(json.dumps(result["data"], ensure_ascii=False, indent=2))
-    return 0
+        for document_name, type_name in targets:
+            key = f"{document_name}:{type_name}"
+            result = await session.evaluate("SCHEMA", {"documentName": document_name, "type": type_name})
+            if result.get("error"):
+                payload[key] = {"ok": False, "error": str(result["error"])}
+                all_ok = False
+            else:
+                payload[key] = {"ok": True, "data": result["data"]}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if all_ok else 1
 
 
-async def _command_list(settings: Settings, document_name: str, folder: str | None, type_name: str | None) -> int:
+async def _command_list(
+    settings: Settings,
+    document_names: list[str],
+    folder: str | None,
+    type_name: str | None,
+) -> int:
+    try:
+        targets = logic.parse_list_targets(document_names, type_name)
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
     async with FoundrySession("list", settings) as session:
-        result = await session.evaluate(
-            "LIST",
-            {"documentName": document_name, "folder": folder, "type": type_name},
-        )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+        if len(targets) == 1:
+            output: list | dict[str, list] = await session.evaluate(
+                "LIST",
+                {"documentName": targets[0], "folder": folder, "type": type_name},
+            )
+        else:
+            output = {
+                document_name: await session.evaluate(
+                    "LIST",
+                    {"documentName": document_name, "folder": folder, "type": None},
+                )
+                for document_name in targets
+            }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1280,9 +1360,9 @@ async def async_main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return await _command_doctor(settings)
     if args.command == "schema":
-        return await _command_schema(settings, args.document_name, args.type_name)
+        return await _command_schema(settings, args.targets)
     if args.command == "list":
-        return await _command_list(settings, args.document_name, args.folder, args.type_name)
+        return await _command_list(settings, args.document_names, args.folder, args.type_name)
     if args.command == "get":
         return await _command_get(settings, args.target)
     if args.command == "check":

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -13,9 +15,20 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
 ID_RE = re.compile(r"^[A-Za-z0-9]{16}$")
 ALPHABET = string.ascii_letters + string.digits
 DOCUMENT_NAMES = ("Actor", "Item", "JournalEntry", "Scene")
+SCHEMA_DOCUMENT_NAMES = ("Actor", "Item", "JournalEntryPage", "Scene", "Level")
 EMBEDDED_KEYS = ("items", "pages", "levels")
 DEFAULT_LEVEL_ID = "defaultLevel0000"
 SCENE_MANUAL_KEYS = ("tokens", "walls", "lights", "sounds", "notes", "drawings", "tiles", "regions")
@@ -23,6 +36,9 @@ JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 
 SYSTEM_ITEM_NAMES = {"Unarmed Attack", "Vehicle Frame"}
 HTML_SUFFIXES = (".notes", ".description", ".handlerNotes", ".text.content")
 SECTION_RE = re.compile(r"^// @name ([A-Z0-9_]+)\s*$", re.MULTILINE)
+RULES_HEADING_RE = re.compile(r"^## Rules[ \t]*\r?$", re.MULTILINE)
+DEFAULT_MAX_SESSIONS = 30
+DEFAULT_SESSION_WINDOW_MINUTES = 30
 IGNORED_ASSET_FILES = {"thumbs.db", "desktop.ini"}
 WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"
@@ -644,6 +660,162 @@ def save_upload_index(path: Path, index: dict) -> None:
     write_json_atomic(path, index)
 
 
+def parse_int_setting(name: str, raw: str | None, *, default: int, minimum: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {raw!r})") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {raw!r})")
+    return value
+
+
+def normalize_session_url(url: str) -> str:
+    raw = url.strip().rstrip("/")
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+    return parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower()).geturl().rstrip("/")
+
+
+def load_session_log(path: Path) -> dict[str, list[float]]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned: dict[str, list[float]] = {}
+    for key, entries in data.items():
+        if not isinstance(key, str) or not isinstance(entries, list):
+            continue
+        timestamps = [
+            float(value)
+            for value in entries
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        ]
+        if timestamps:
+            cleaned[key] = timestamps
+    return cleaned
+
+
+class FileLock:
+    def __init__(self, path: Path, *, blocking: bool = True, busy_message: str | None = None):
+        self.path = path
+        self.blocking = blocking
+        self.busy_message = busy_message or f"Lock is already held: {path}"
+        self._handle = None
+
+    def acquire(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self.path.open("a+b")
+        except OSError as exc:
+            raise EnvError(f"Could not open lock file {self.path}: {exc}") from exc
+        fd = handle.fileno()
+        try:
+            if fcntl is not None:
+                flags = fcntl.LOCK_EX if self.blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(fd, flags)
+                except BlockingIOError as exc:
+                    raise EnvError(self.busy_message) from exc
+                except OSError as exc:
+                    if not self.blocking and exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                        raise EnvError(self.busy_message) from exc
+                    raise EnvError(f"Could not lock {self.path}: {exc}") from exc
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                mode = msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK
+                try:
+                    handle.seek(0)
+                    if os.fstat(fd).st_size == 0:
+                        handle.write(b"\0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(fd, mode, 1)
+                except OSError as exc:
+                    if not self.blocking and exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                        raise EnvError(self.busy_message) from exc
+                    raise EnvError(f"Could not lock {self.path}: {exc}") from exc
+        except BaseException:
+            handle.close()
+            raise
+        self._handle = handle
+
+    def release(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        try:
+            fd = handle.fileno()
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                handle.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+
+    def __enter__(self) -> FileLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> bool:
+        self.release()
+        return False
+
+
+def active_session_lock(path: Path) -> FileLock:
+    return FileLock(path, blocking=False, busy_message="Another prep session is already running.")
+
+
+def claim_session_slot(
+    path: Path,
+    url: str,
+    *,
+    max_sessions: int,
+    window_minutes: int,
+    now: float | None = None,
+) -> int:
+    if max_sessions <= 0:
+        return 0
+    if window_minutes <= 0:
+        raise ValueError("FOUNDRY_SESSION_WINDOW_MINUTES must be an integer >= 1")
+    current = time.time() if now is None else float(now)
+    window_seconds = window_minutes * 60
+    cutoff = current - window_seconds
+    key = normalize_session_url(url)
+    with FileLock(path.with_suffix(".lock"), blocking=True):
+        log = load_session_log(path)
+        pruned: dict[str, list[float]] = {}
+        for entry_key, entries in log.items():
+            recent = sorted(ts for ts in entries if ts > cutoff)
+            if recent:
+                pruned[entry_key] = recent
+        active = pruned.get(key, [])
+        if len(active) >= max_sessions:
+            oldest_blocking = active[len(active) - max_sessions]
+            wait_seconds = max(1, math.ceil(oldest_blocking + window_seconds - current))
+            wait_minutes = max(1, math.ceil(wait_seconds / 60))
+            unit = "minute" if wait_minutes == 1 else "minutes"
+            raise EnvError(
+                f"Session limit reached: {len(active)} sessions in the last {window_minutes} minutes for {key} "
+                f"(limit {max_sessions}). Wait about {wait_minutes} {unit} before trying again "
+                "(the GM can change FOUNDRY_MAX_SESSIONS or FOUNDRY_SESSION_WINDOW_MINUTES in .env)."
+            )
+        updated = [*active, current]
+        pruned[key] = updated
+        write_json_atomic(path, pruned)
+        return len(updated)
+
+
 def normalize_ws(value: str) -> str:
     return " ".join(value.split())
 
@@ -744,12 +916,64 @@ def extract_json_object(text: str) -> dict:
     return value
 
 
+def parse_list_targets(document_names: list[str], type_name: str | None) -> list[str]:
+    if not document_names:
+        raise ValueError("Give at least one document collection")
+    seen: set[str] = set()
+    targets: list[str] = []
+    available = ", ".join(DOCUMENT_NAMES)
+    for name in document_names:
+        if name not in DOCUMENT_NAMES:
+            raise ValueError(f"Unknown document collection {name!r}. Available: {available}")
+        if name in seen:
+            raise ValueError(f"Duplicate document collection: {name}")
+        seen.add(name)
+        targets.append(name)
+    if type_name is not None and len(targets) > 1:
+        raise ValueError("--type cannot be used with multiple collections")
+    return targets
+
+
+def parse_schema_targets(raw_args: list[str]) -> tuple[str, list[tuple[str, str]]]:
+    if not raw_args:
+        raise ValueError("Use 'schema <Document> <type>' or 'schema <Document:type>...'")
+    available = ", ".join(SCHEMA_DOCUMENT_NAMES)
+    has_colon = [":" in arg for arg in raw_args]
+    if any(has_colon):
+        if not all(has_colon):
+            raise ValueError("Do not mix '<Document> <type>' with '<Document:type>' arguments")
+        seen: set[tuple[str, str]] = set()
+        targets: list[tuple[str, str]] = []
+        for arg in raw_args:
+            if arg.count(":") != 1:
+                raise ValueError(f"Invalid schema target {arg!r}. Use <Document:type>")
+            doc, type_name = arg.split(":", 1)
+            if not doc or not type_name or doc != doc.strip() or type_name != type_name.strip():
+                raise ValueError(f"Invalid schema target {arg!r}. Use <Document:type>")
+            if doc not in SCHEMA_DOCUMENT_NAMES:
+                raise ValueError(f"Unknown document {doc!r} in {arg!r}. Available: {available}")
+            pair = (doc, type_name)
+            if pair in seen:
+                raise ValueError(f"Duplicate schema target: {doc}:{type_name}")
+            seen.add(pair)
+            targets.append(pair)
+        return "batch", targets
+    if len(raw_args) != 2:
+        raise ValueError("Use 'schema <Document> <type>' or 'schema <Document:type>...'")
+    doc, type_name = raw_args
+    if doc not in SCHEMA_DOCUMENT_NAMES:
+        raise ValueError(f"Unknown document {doc!r}. Available: {available}")
+    if not type_name or type_name != type_name.strip():
+        raise ValueError("Type name cannot be empty")
+    return "single", [(doc, type_name)]
+
+
 def rules_from_agents(path: Path) -> str:
     text = path.read_text(encoding="utf-8-sig")
-    marker = "## Rules"
-    if marker not in text:
+    match = RULES_HEADING_RE.search(text)
+    if match is None:
         raise ValueError("AGENTS.md has no Rules section")
-    return text.split(marker, 1)[1].strip()
+    return text[match.end() :].strip()
 
 
 def initial_messages(
