@@ -23,6 +23,10 @@ JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 
 SYSTEM_ITEM_NAMES = {"Unarmed Attack", "Vehicle Frame"}
 HTML_SUFFIXES = (".notes", ".description", ".handlerNotes", ".text.content")
 SECTION_RE = re.compile(r"^// @name ([A-Z0-9_]+)\s*$", re.MULTILINE)
+IGNORED_ASSET_FILES = {"thumbs.db", "desktop.ini"}
+WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"
+}
 
 
 class EnvError(Exception):
@@ -333,6 +337,14 @@ def _iter_non_prep_image_fields(data: dict):
             yield item
 
 
+def is_windows_compatible_name(name: str) -> bool:
+    return (
+        not name.endswith((".", " "))
+        and not any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)
+        and name.partition(".")[0].rstrip(" ").upper() not in WINDOWS_RESERVED_NAMES
+    )
+
+
 def check_prep_ref(assets_dir: Path, ref: str) -> tuple[Path | None, str | None]:
     if "\\" in ref:
         return None, f"Image path must not contain a backslash (\\): {ref}"
@@ -346,8 +358,14 @@ def check_prep_ref(assets_dir: Path, ref: str) -> tuple[Path | None, str | None]
     if not relative or relative.endswith("/"):
         return None, f"No file for {ref} (expected at content/assets/{relative})"
     segments = relative.split("/")
-    if any(seg in {"", ".", ".."} or ":" in seg for seg in segments):
+    if any(seg in {"", ".", ".."} for seg in segments):
         return None, f"Invalid image path: {ref}"
+    for seg in segments:
+        if not is_windows_compatible_name(seg):
+            return None, (
+                f"Name {seg!r} in {ref!r} is not compatible with Windows. "
+                "Rename the file or folder and update the JSON reference."
+            )
     if not assets_dir.is_dir():
         return None, f"No file for {ref} (expected at content/assets/{relative})"
     current = assets_dir
@@ -464,7 +482,11 @@ def asset_files(assets_dir: Path) -> list[dict]:
     seen_paths: dict[str, Path] = {}
     for src in assets_dir.rglob("*"):
         relative_path = src.relative_to(assets_dir)
-        if not src.is_file() or any(part.startswith(".") for part in relative_path.parts):
+        if (
+            not src.is_file()
+            or any(part.startswith(".") for part in relative_path.parts)
+            or src.name.casefold() in IGNORED_ASSET_FILES
+        ):
             continue
         nfc_parts = [unicodedata.normalize("NFC", part) for part in relative_path.parts]
         relative = "/".join(nfc_parts)

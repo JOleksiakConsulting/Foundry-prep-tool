@@ -151,6 +151,8 @@ A scene file holds only the background. Put one level in `levels`. `apply` reads
 
 Put images in `content/assets/`. `apply` uploads the images to the `prep/` folder in the world data. In JSON, start the path with `prep/`. The file `content/assets/handouts/list.jpg` is `"src": "prep/handouts/list.jpg"`. If that file is already on the server and the local file is not changed, `apply` does not upload it again.
 
+Names in `prep/` references must be compatible with Windows on every operating system: no reserved names such as `CON.png`, forbidden characters such as `?` or `*`, or trailing dots or spaces. Polish letters and spaces within names are allowed. If validation rejects a name, rename the file or folder and update its JSON reference.
+
 ```bash
 uv run prep check content/actors/night-guard.json
 uv run prep apply content/actors/night-guard.json

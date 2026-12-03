@@ -257,6 +257,35 @@ class LocalCheckTests(unittest.TestCase):
                 result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
                 self.assertFalse(result["ok"], bad)
 
+    def test_windows_incompatible_asset_names_are_rejected_before_disk_lookup(self):
+        names = [
+            "CON.png", "aux.jpg", "NUL", "PRN.tar.png", "COM1.png", "lpt9.jpg",
+            "COM¹.png", "LPT².jpg", "CON .png", "map.png.", "map.png ",
+            *[f"map{char}.png" for char in '<>:"|?*\x00\x1f'],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in names:
+                for ref in (f"prep/{name}", f"prep/{name}/map.png"):
+                    with self.subTest(ref=ref):
+                        doc = npc()
+                        doc["data"]["img"] = ref
+                        result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+                        self.assertFalse(result["ok"])
+                        self.assertTrue(any("not compatible with Windows" in err for err in result["errors"]), result["errors"])
+
+    def test_portable_asset_names_allow_polish_letters_spaces_and_device_prefixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            folder = assets / "Załączniki Łukasza"
+            folder.mkdir()
+            for name in ("Żółta mapa.png", "CONifer.png", "COM10.png", "LPT0.jpg"):
+                with self.subTest(name=name):
+                    (folder / name).write_bytes(b"image")
+                    doc = npc()
+                    doc["data"]["img"] = f"prep/{folder.name}/{name}"
+                    result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                    self.assertTrue(result["ok"], result["errors"])
+
 
 def png_bytes(width: int, height: int) -> bytes:
     ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
@@ -462,6 +491,22 @@ class IdAssignmentTests(unittest.TestCase):
 
 
 class AssetUploadTests(unittest.TestCase):
+    def test_skips_windows_metadata_files_in_all_directories_case_insensitively(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            nested = assets / "handouts"
+            nested.mkdir()
+            for directory in (assets, nested):
+                for name in ("Thumbs.db", "DESKTOP.INI", "thumbs.db.png"):
+                    (directory / name).write_bytes(b"data")
+            files = logic.asset_files(assets)
+            self.assertEqual(
+                [item["path"] for item in files],
+                ["prep/handouts/thumbs.db.png", "prep/thumbs.db.png"],
+            )
+            self.assertTrue((assets / "Thumbs.db").is_file())
+            self.assertTrue((nested / "DESKTOP.INI").is_file())
+
     def test_lists_files_and_skips_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp) / "assets"
