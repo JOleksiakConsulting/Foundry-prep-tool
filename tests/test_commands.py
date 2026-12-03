@@ -7,8 +7,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,11 +20,13 @@ import prep
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_cli(*args: str, env: dict[str, str] | None = None, timeout: int | None = None):
+def run_cli(*args: str, env: dict[str, str | None] | None = None, timeout: int | None = None):
     child_env = os.environ.copy()
-    if env is not None:
-        child_env.update(env)
-    child_env["PYTHONIOENCODING"] = "utf-8"
+    for key, value in (env or {}).items():
+        if value is None:
+            child_env.pop(key, None)
+        else:
+            child_env[key] = value
     return subprocess.run(
         [sys.executable, str(ROOT / "prep.py"), *args],
         cwd=ROOT,
@@ -135,7 +139,7 @@ class ApplyTests(unittest.TestCase):
                     settle_seconds=0,
                 )
             )
-        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
 
     def test_allow_gm_warns_and_continues(self):
         def handler(name, arg, calls):
@@ -172,7 +176,7 @@ class ApplyTests(unittest.TestCase):
             if name == "OTHER_USERS":
                 return []
             if name == "VALIDATE":
-                return {"errors": ["Actor: nieznany typ npcc. Dostępne: npc, agent"], "exists": False, "existingType": None}
+                return {"errors": ["Actor: unknown type npcc. Available: npc, agent"], "exists": False, "existingType": None}
             raise AssertionError(name)
 
         job = prep.ApplyJob(
@@ -195,7 +199,7 @@ class ApplyTests(unittest.TestCase):
             if name == "VALIDATE":
                 return {"errors": [], "exists": False, "existingType": None}
             if name == "UPSERT":
-                return {"error": f"{arg['data']['_id']} istnieje jako Item, plik mówi Actor", "stepsDone": []}
+                return {"error": f"{arg['data']['_id']} already exists as Item, but the file says Actor", "stepsDone": []}
             raise AssertionError(name)
 
         job = prep.ApplyJob(
@@ -209,7 +213,7 @@ class ApplyTests(unittest.TestCase):
         )[0]
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["steps"], [])
-        self.assertIn("istnieje jako Item", result["reason"])
+        self.assertIn("already exists as Item", result["reason"])
 
     def test_debug_fail_after_update_is_partial_and_retry_is_ok(self):
         phase = {"fail": True}
@@ -561,7 +565,7 @@ class ApplyTests(unittest.TestCase):
             if name == "VALIDATE":
                 self.assertTrue(logic.is_valid_id(arg["data"]["_id"]))
                 return {
-                    "errors": ['Actor: nieznany typ npcc. Dostępne: npc, agent'],
+                    "errors": ['Actor: unknown type npcc. Available: npc, agent'],
                     "exists": False,
                     "existingType": None,
                 }
@@ -582,6 +586,86 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(results[0]["missingIds"], ["data"])
         self.assertIsNone(results[0]["willBe"])
 
+    def test_check_and_apply_reject_type_mismatch_and_foreign_id_before_upsert(self):
+        world = FoundryStandIn()
+        actor_id = "ExistingAgent001"
+        item_id = "ExistingItem0001"
+        world.docs["Actor"][actor_id] = {"_id": actor_id, "name": "Agent", "type": "agent"}
+        world.docs["Item"][item_id] = {"_id": item_id, "name": "Knife", "type": "weapon"}
+
+        type_clash_doc = {"documentName": "Actor", "data": {"_id": actor_id, "name": "Agent", "type": "npc"}}
+        foreign_clash_doc = {"documentName": "Actor", "data": {"_id": item_id, "name": "Car", "type": "vehicle"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            type_path = root / "type-clash.json"
+            foreign_path = root / "foreign-clash.json"
+            type_path.write_text(json.dumps(type_clash_doc) + "\n", encoding="utf-8")
+            foreign_path.write_text(json.dumps(foreign_clash_doc) + "\n", encoding="utf-8")
+
+            check_session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+            checked = run(prep.check_in_session(check_session, [type_path, foreign_path], assets_dir=root))
+
+        self.assertFalse(checked[0]["ok"])
+        self.assertIsNone(checked[0]["willBe"])
+        self.assertTrue(any("already exists as agent, but the file says npc" in err for err in checked[0]["errors"]))
+
+        self.assertFalse(checked[1]["ok"])
+        self.assertIsNone(checked[1]["willBe"])
+        self.assertTrue(any("already exists as Item, but the file says Actor" in err for err in checked[1]["errors"]))
+
+        apply_session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+        jobs = [
+            prep.ApplyJob(file="type-clash.json", document=type_clash_doc),
+            prep.ApplyJob(file="foreign-clash.json", document=foreign_clash_doc),
+        ]
+        applied = run(
+            prep.apply_in_session(
+                apply_session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+            )
+        )
+        self.assertEqual([r["status"] for r in applied], ["error", "error"])
+        self.assertEqual([r["steps"] for r in applied], [[], []])
+        self.assertIn("already exists as agent, but the file says npc", applied[0]["reason"])
+        self.assertIn("already exists as Item, but the file says Actor", applied[1]["reason"])
+        called_names = [name for name, _arg in apply_session.calls]
+        self.assertNotIn("UPSERT", called_names)
+        self.assertNotIn("WORLD_FRAMES", called_names)
+
+    def test_check_and_apply_reject_existing_type_mismatch_even_when_validate_errors_empty(self):
+        doc_id = "TypeMismatch0001"
+        doc = {"documentName": "Actor", "data": {"_id": doc_id, "name": "Anna", "type": "npc"}}
+
+        def handler(name, arg, _calls):
+            if name == "OTHER_USERS":
+                return []
+            if name == "VALIDATE":
+                return {"errors": [], "exists": True, "existingType": "agent"}
+            raise AssertionError(f"Unexpected call after type mismatch: {name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mismatch.json"
+            path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+            checked = run(prep.check_in_session(ScriptedSession(handler), [path], assets_dir=Path(tmp)))
+        self.assertFalse(checked[0]["ok"])
+        self.assertIsNone(checked[0]["willBe"])
+        self.assertIn(f"{doc_id} already exists as agent, but the file says npc", checked[0]["errors"])
+
+        applied = run(
+            prep.apply_in_session(
+                ScriptedSession(handler),
+                [prep.ApplyJob(file="mismatch.json", document=doc)],
+                allow_gm=False,
+                fail_after=None,
+                poll_timeout=0,
+                poll_interval=0,
+                settle_seconds=0,
+            )
+        )
+        self.assertEqual(applied[0]["status"], "error")
+        self.assertEqual(applied[0]["steps"], [])
+        self.assertIn(f"{doc_id} already exists as agent, but the file says npc", applied[0]["reason"])
+
     def test_check_ok_with_missing_ids_keeps_checksum_and_will_create(self):
         def handler(name, arg, _calls):
             if name == "VALIDATE":
@@ -599,6 +683,76 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(results[0]["missingIds"], ["data"])
         self.assertEqual(results[0]["willBe"], "created")
 
+    def test_agent_lukasz_full_apply_and_publish_with_polish_diacritics(self):
+        world = FoundryStandIn()
+        remote: set[str] = set()
+
+        def handler(name, arg, _calls):
+            if name == "LIST_REMOTE":
+                return {"files": [f"https://host/{path}" for path in sorted(remote)]}
+            if name == "UPLOAD_ASSET":
+                remote.add(arg["path"])
+                return {"path": "https://host/" + arg["path"]}
+            return world.dispatch(name, arg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            nfd_dir = assets / unicodedata.normalize("NFD", "portrety")
+            nfd_dir.mkdir(parents=True)
+            (nfd_dir / unicodedata.normalize("NFD", "łukasz-ścibor.png")).write_bytes(b"png")
+            index_path = root / "asset-index.json"
+            actor_path = root / "agent-lukasz.json"
+            doc = {
+                "documentName": "Actor",
+                "folder": "Zespół Łukasza",
+                "data": {
+                    "name": "Agent Łukasz",
+                    "type": "agent",
+                    "img": "prep/portrety/łukasz-ścibor.png",
+                    "system": {"notes": "<p>Śledczy z Łodzi — zażółć gęślą jaźń.</p>"},
+                },
+            }
+            actor_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
+
+            prepared = prep.prepare_apply_paths([actor_path], assets)
+            self.assertIsNone(prepared[0].early)
+            saved_bytes = actor_path.read_bytes()
+            self.assertFalse(saved_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", saved_bytes)
+            saved_doc = json.loads(saved_bytes.decode("utf-8"))
+            doc_id = saved_doc["data"]["_id"]
+            self.assertTrue(logic.is_valid_id(doc_id))
+            self.assertEqual(saved_doc["data"]["name"], "Agent Łukasz")
+
+            session = ScriptedSession(handler)
+            with contextlib.redirect_stderr(io.StringIO()):
+                uploaded_first = run(prep.publish_assets(session, assets, index_path))
+                uploaded_second = run(prep.publish_assets(session, assets, index_path))
+            self.assertEqual(uploaded_first, ["prep/portrety/łukasz-ścibor.png"])
+            self.assertEqual(uploaded_second, [])
+
+            jobs = [prep.ApplyJob(prepared[0].file, prepared[0].document)]
+            first = run(
+                prep.apply_in_session(
+                    session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+                )
+            )[0]
+            self.assertEqual(first["status"], "ok", first)
+            self.assertEqual(first["action"], "created")
+            self.assertEqual(first["mismatches"], [])
+
+            second = run(
+                prep.apply_in_session(
+                    session, jobs, allow_gm=False, fail_after=None, poll_timeout=0, poll_interval=0, settle_seconds=0
+                )
+            )[0]
+            self.assertEqual(second["status"], "ok", second)
+            self.assertEqual(second["action"], "updated")
+            stored = world.docs["Actor"][doc_id]
+            self.assertEqual(stored["name"], "Agent Łukasz")
+            self.assertEqual(len(prep._unarmed(stored)), 1)
+
 
 class GenerateTests(unittest.TestCase):
     def test_retries_then_writes_without_touching_existing_file(self):
@@ -607,7 +761,7 @@ class GenerateTests(unittest.TestCase):
         def post(body, url, api_key):
             posts["n"] += 1
             self.assertEqual(body["temperature"], 0.4)
-            self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
+            self.assertNotIn("chat_template_kwargs", body)
             self.assertEqual(api_key, "sekret")
             if posts["n"] == 1:
                 return '{"documentName": "Actor", "data": {"name": "Anna", "type": "npc", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}'
@@ -714,6 +868,18 @@ class GenerateTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
+    def test_invalid_asset_tree_stops_before_any_remote_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            session = ScriptedSession(lambda *_args: self.fail("No remote call should occur"))
+            with mock.patch("logic.asset_path_errors", return_value=["Invalid asset path: CON.png"]):
+                with self.assertRaises(logic.EnvError):
+                    run(prep.publish_assets(session, assets, root / "index.json"))
+            self.assertEqual(session.calls, [])
+            self.assertFalse((root / "index.json").exists())
+
     def test_publish_uploads_then_skips_the_same_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -758,6 +924,246 @@ class PublishTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_asset_errors_stop_check_and_apply_before_browser_or_id_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            document = root / "npc.json"
+            document.write_text('{"documentName":"Actor","data":{"name":"Guard","type":"npc"}}', encoding="utf-8")
+            original = document.read_bytes()
+            errors = ["Invalid asset path: CON.png"]
+            settings = prep.Settings("http://127.0.0.1:9", "Prep", "", None, None, None)
+            for command in ("check", "apply"):
+                with (
+                    self.subTest(command=command),
+                    mock.patch.object(prep, "project_root", return_value=root),
+                    mock.patch("logic.asset_path_errors", return_value=errors) as scan,
+                    mock.patch.object(prep, "FoundrySession") as browser,
+                    mock.patch.object(prep, "prepare_apply_paths") as prepare,
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                ):
+                    if command == "check":
+                        code = run(prep._command_check(settings, [str(document)]))
+                    else:
+                        code = run(prep._command_apply(settings, [str(document)], False, None))
+                    self.assertEqual(code, 1)
+                    result = json.loads(stdout.getvalue())
+                    if command == "check":
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["errors"], errors)
+                    else:
+                        self.assertEqual(result["status"], "error")
+                        self.assertIn(errors[0], result["reason"])
+                    scan.assert_called_once_with(root / "content" / "assets")
+                    browser.assert_not_called()
+                    prepare.assert_not_called()
+                    self.assertEqual(document.read_bytes(), original)
+
+    def test_apply_blocks_before_uploading_assets_when_other_users_active(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        cases = [
+            ([{"name": "Ewa", "isGM": False}], True, "Players are logged in: Ewa"),
+            ([{"name": "Mistrz", "isGM": True}], False, "Another GM is logged in: Mistrz"),
+        ]
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        for users, allow_gm, expected_message in cases:
+            with self.subTest(users=users, allow_gm=allow_gm), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                assets = root / "content" / "assets"
+                assets.mkdir(parents=True)
+                (assets / "portret.png").write_bytes(b"png")
+                document = root / "npc.json"
+                document.write_text(
+                    json.dumps(
+                        {
+                            "documentName": "Actor",
+                            "data": {
+                                "_id": "GuardApply000001",
+                                "name": "Guard",
+                                "type": "npc",
+                                "img": "prep/portret.png",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                def handler(name, _arg, _calls, active_users=users):
+                    if name == "OTHER_USERS":
+                        return list(active_users)
+                    raise AssertionError(f"Unexpected call after blocked guard: {name}")
+
+                session = ScriptedSession(handler)
+                with (
+                    mock.patch.object(prep, "project_root", return_value=root),
+                    mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                ):
+                    with self.assertRaises(logic.EnvError) as caught:
+                        run(prep._command_apply(settings, [str(document)], allow_gm, None))
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertEqual(session.calls, [("OTHER_USERS", None)])
+                self.assertFalse((root / "artifacts" / "asset-index.json").exists())
+
+    def test_apply_with_allow_gm_checks_users_before_uploading_assets_and_warns(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        world = FoundryStandIn()
+        world.users = [{"name": "Mistrz", "isGM": True}]
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "content" / "assets"
+            assets.mkdir(parents=True)
+            (assets / "portret.png").write_bytes(b"png")
+            document = root / "npc.json"
+            document.write_text(
+                json.dumps(
+                    {
+                        "documentName": "Actor",
+                        "data": {
+                            "_id": "GuardApply000002",
+                            "name": "Guard",
+                            "type": "npc",
+                            "img": "prep/portret.png",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(lambda name, arg, _calls: world.dispatch(name, arg))
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                mock.patch.object(prep.asyncio, "sleep", new=mock.AsyncMock()),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = run(prep._command_apply(settings, [str(document)], True, None))
+            self.assertEqual(code, 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(result["status"], "ok")
+            self.assertIn("otherGmActive: Mistrz", result["warnings"])
+            call_names = [name for name, _arg in session.calls]
+            self.assertEqual(call_names[0], "OTHER_USERS")
+            self.assertLess(call_names.index("OTHER_USERS"), call_names.index("LIST_REMOTE"))
+            self.assertLess(call_names.index("LIST_REMOTE"), call_names.index("UPLOAD_ASSET"))
+            self.assertTrue((root / "artifacts" / "asset-index.json").is_file())
+
+    def test_apply_mid_batch_session_crash_raises_enverror_skips_sleep_and_merges_early_results(self):
+        seen_exit: list[type | None] = []
+
+        class RecordingContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                seen_exit.append(exc_type)
+                return False
+
+        world = FoundryStandIn()
+
+        def handler(name, arg, _calls):
+            if name == "VALIDATE" and arg["data"]["_id"] == "SecondCrash00001":
+                raise RuntimeError("Target page closed")
+            return world.dispatch(name, arg)
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            early_bad = root / "01-bad.json"
+            first_ok = root / "02-first.json"
+            second_crash = root / "03-second.json"
+            third_skipped = root / "04-third.json"
+            early_bad.write_text("{", encoding="utf-8")
+            first_ok.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "FirstOkItem00001", "name": "One", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            second_crash.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "SecondCrash00001", "name": "Two", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            third_skipped.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "ThirdAfter000001", "name": "Three", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(handler)
+            sleep_mock = mock.AsyncMock()
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "load_settings", return_value=settings),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: RecordingContext(session)),
+                mock.patch.object(prep.asyncio, "sleep", new=sleep_mock),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = prep.main(["apply", str(early_bad), str(first_ok), str(second_crash), str(third_skipped)])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(seen_exit, [logic.EnvError])
+        sleep_mock.assert_not_awaited()
+        self.assertIn("Target page closed", stderr.getvalue())
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual([Path(item["file"]).name for item in lines], ["01-bad.json", "02-first.json", "03-second.json", "04-third.json"])
+        self.assertEqual([item["status"] for item in lines], ["error", "ok", "error", "error"])
+        self.assertIn("Invalid JSON", lines[0]["reason"])
+        self.assertIn("Target page closed", lines[2]["reason"])
+        self.assertIn("Target page closed", lines[3]["reason"])
+
+    def test_apply_guard_error_with_mixed_batch_keeps_empty_enverror_results(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            early_bad = root / "bad.json"
+            valid_doc = root / "ok.json"
+            early_bad.write_text("{", encoding="utf-8")
+            valid_doc.write_text(
+                json.dumps({"documentName": "Item", "data": {"_id": "MixedGuard000001", "name": "One", "type": "gear"}}),
+                encoding="utf-8",
+            )
+            session = ScriptedSession(lambda name, _arg, _calls: [{"name": "Ewa", "isGM": False}] if name == "OTHER_USERS" else None)
+            with (
+                mock.patch.object(prep, "project_root", return_value=root),
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+            ):
+                with self.assertRaises(logic.EnvError) as caught:
+                    run(prep._command_apply(settings, [str(early_bad), str(valid_doc)], True, None))
+        self.assertEqual(caught.exception.results, [])
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
+
     def test_help_lists_commands(self):
         proc = run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -783,8 +1189,8 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(out.read_text(encoding="utf-8"), "{}")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("Plik już istnieje", proc.stderr)
-        self.assertNotIn("Foundry nie odpowiada", proc.stderr)
+        self.assertIn("File already exists", proc.stderr)
+        self.assertNotIn("Foundry does not respond", proc.stderr)
 
     def test_unexpected_error_exits_with_code_2(self):
         async def boom(_argv=None):
@@ -798,15 +1204,96 @@ class CliTests(unittest.TestCase):
         finally:
             prep.async_main = original
         self.assertEqual(code, 2)
-        self.assertIn("Nieoczekiwany błąd: RuntimeError: strona padła", stderr.getvalue())
+        self.assertIn("Unexpected error: RuntimeError: strona padła", stderr.getvalue())
+
+    def test_configure_stdio_reconfigures_cp1252_and_tolerates_stringio(self):
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        out = io.TextIOWrapper(raw_out, encoding="cp1252")
+        err = io.TextIOWrapper(raw_err, encoding="cp1252", errors="backslashreplace")
+        prep.configure_stdio(out, err)
+        self.assertEqual(out.errors, "strict")
+        self.assertEqual(err.errors, "backslashreplace")
+        out.write("Agent Łukasz\n")
+        err.write("Nie udało się\n")
+        err.write("zły bajt: \udcff\n")
+        out.flush()
+        err.flush()
+        self.assertEqual(raw_out.getvalue().decode("utf-8"), "Agent Łukasz\n")
+        self.assertEqual(raw_err.getvalue().decode("utf-8"), "Nie udało się\nzły bajt: \\udcff\n")
+        prep.configure_stdio(io.StringIO(), None)
+
+    def test_subprocess_pipe_with_cp1252_env_still_outputs_utf8_for_polish_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actor = root / "agent-łukasz.json"
+            doc = {"documentName": "Actor", "data": {"name": "Agent Łukasz", "type": "agent", "items": [{"name": "Unarmed Attack", "type": "weapon"}]}}
+            actor.write_bytes(b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+            pattern = (root / "*.json").as_posix()
+            proc = run_cli("check", pattern, env={"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": None}, timeout=30)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        parsed = json.loads(proc.stdout.strip())
+        self.assertIn("agent-łukasz.json", parsed["file"])
+        self.assertTrue(any("System item" in err for err in parsed["errors"]))
+
+    def test_expand_file_args_expands_globs_in_order_and_rejects_empty_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = root / "items"
+            items.mkdir()
+            (items / "b-łukasz.json").write_text("{}", encoding="utf-8")
+            (items / "a-żółć.json").write_text("{}", encoding="utf-8")
+            (items / "podkatalog.json").mkdir()
+            pattern = (items / "*.json").as_posix()
+            expanded = prep.expand_file_args([pattern])
+            self.assertEqual([p.name for p in expanded], ["a-żółć.json", "b-łukasz.json"])
+
+            literal_missing = (root / "brak.json").as_posix()
+            self.assertEqual(prep.expand_file_args([literal_missing]), [Path(literal_missing)])
+
+            empty_pattern = (root / "pusto" / "*.json").as_posix()
+            with self.assertRaises(prep.UserError) as caught:
+                prep.expand_file_args([empty_pattern])
+            self.assertIn("No files match the pattern", str(caught.exception))
+
+    def test_get_accepts_utf8_bom_file_with_polish_name(self):
+        class DummyContext:
+            def __init__(self, session):
+                self.session = session
+
+            async def __aenter__(self):
+                return self.session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        doc_id = "LukaszAgent00001"
+        session = ScriptedSession(
+            lambda name, arg, _c: {"data": {"_id": arg["id"], "name": "Agent Łukasz", "type": "agent"}}
+            if name == "GET"
+            else None
+        )
+        settings = prep.Settings("http://127.0.0.1:30000", "Prep", "x", None, None, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent-lukasz.json"
+            payload = {"documentName": "Actor", "data": {"_id": doc_id, "name": "Agent Łukasz", "type": "agent"}}
+            path.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(prep, "FoundrySession", side_effect=lambda *_a, **_kw: DummyContext(session)),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = run(prep._command_get(settings, str(path)))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["name"], "Agent Łukasz")
 
     def test_doctor_when_foundry_is_down(self):
         if importlib.util.find_spec("playwright") is None:
-            self.skipTest("playwright nie jest zainstalowany")
+            self.skipTest("playwright is not installed")
         env = {"FOUNDRY_URL": "http://127.0.0.1:39991", "FOUNDRY_USER": "Prep", "FOUNDRY_PASSWORD": "zle"}
         proc = run_cli("doctor", env=env, timeout=90)
         self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("Foundry nie odpowiada pod", proc.stderr)
+        self.assertIn("Foundry does not respond at", proc.stderr)
 
 
 class SmokeFlowTests(unittest.TestCase):
@@ -840,6 +1327,7 @@ class SmokeFlowTests(unittest.TestCase):
                 )
             )
         self.assertTrue(report["ok"], json.dumps(report, ensure_ascii=False, indent=2))
+        self.assertEqual([row["n"] for row in report["results"]], list(range(1, len(report["results"]) + 1)))
         self.assertTrue(all(row["status"] != "FAIL" for row in report["results"]))
         self.assertEqual(world.docs["Actor"], {})
         self.assertEqual(world.docs["Item"], {})
@@ -912,12 +1400,53 @@ class SmokeFlowTests(unittest.TestCase):
                 )
             )
         self.assertFalse(report["ok"])
-        self.assertEqual(report["results"][-1]["title"], "przerwane")
+        self.assertEqual(report["results"][-1]["title"], "aborted")
         self.assertEqual(world.docs["Actor"], {})
+
+    def test_smoke_blocks_before_uploading_assets_or_cleanup_when_other_users_active(self):
+        cases = [
+            ([{"name": "Ewa", "isGM": False}], True, "Players are logged in: Ewa"),
+            ([{"name": "Mistrz", "isGM": True}], False, "Another GM is logged in: Mistrz"),
+        ]
+        settings = prep.Settings(
+            url="http://127.0.0.1:30000",
+            user="Prep",
+            password="x",
+            llm_url=None,
+            llm_model=None,
+            llm_api_key=None,
+        )
+        for users, allow_gm, expected_message in cases:
+            with self.subTest(users=users, allow_gm=allow_gm), tempfile.TemporaryDirectory() as tmp:
+                work_dir = Path(tmp) / "work"
+
+                def handler(name, _arg, _calls, active_users=users):
+                    if name == "OTHER_USERS":
+                        return list(active_users)
+                    raise AssertionError(f"Unexpected call after blocked guard: {name}")
+
+                session = ScriptedSession(handler)
+                with self.assertRaises(logic.EnvError) as caught:
+                    run(
+                        prep.smoke_in_session(
+                            session,
+                            settings,
+                            keep=False,
+                            allow_gm=allow_gm,
+                            png_path=ROOT / "examples" / "assets" / "smoke.png",
+                            work_dir=work_dir,
+                            settle_seconds=0,
+                            poll_timeout=0,
+                            poll_interval=0,
+                        )
+                    )
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertEqual(session.calls, [("OTHER_USERS", None)])
+                self.assertFalse(work_dir.exists())
 
 
 class FoundryStandIn:
-    """Mały świat na potrzeby smoke: hooki, keepId i sprzątanie ram."""
+    """Small fake world for smoke: hooks, keepId, and frame cleanup."""
 
     def __init__(self, drop_embedded_ids=False):
         self.docs = {"Actor": {}, "Item": {}, "JournalEntry": {}, "Scene": {}}
@@ -949,20 +1478,36 @@ class FoundryStandIn:
         errors = []
         known = types.get(document_name)
         if known and data.get("type") and data["type"] not in known:
-            errors.append(f"{document_name}: nieznany typ {data['type']}. Dostępne: {', '.join(known)}")
+            errors.append(f"{document_name}: unknown type {data['type']}. Available: {', '.join(known)}")
         value = (((data.get("system") or {}).get("statistics") or {}).get("str") or {}).get("value")
         if isinstance(value, str):
-            errors.append("Actor: statistics.str.value musi być liczbą")
+            errors.append("Actor: statistics.str.value must be a number")
         embedded_key = {"Actor": "items", "JournalEntry": "pages", "Scene": "levels"}.get(document_name)
         embedded_name = {"Actor": "Item", "JournalEntry": "JournalEntryPage", "Scene": "Level"}.get(document_name)
         for entry in data.get(embedded_key) or []:
             embedded_types = types.get(embedded_name, [])
             if entry.get("type") and embedded_types and entry["type"] not in embedded_types:
                 errors.append(
-                    f"{embedded_name} {entry.get('name')}: nieznany typ {entry['type']}. Dostępne: {', '.join(embedded_types)}"
+                    f"{embedded_name} {entry.get('name')}: unknown type {entry['type']}. Available: {', '.join(embedded_types)}"
                 )
-        existing = self.docs[document_name].get(data.get("_id"))
-        return {"errors": errors, "exists": existing is not None, "existingType": (existing or {}).get("type")}
+        doc_id = data.get("_id")
+        foreign_document_name = None
+        if doc_id:
+            for name, coll in self.docs.items():
+                if name != document_name and doc_id in coll:
+                    foreign_document_name = name
+                    errors.append(f"{doc_id} already exists as {name}, but the file says {document_name}")
+                    break
+        existing = self.docs[document_name].get(doc_id) if doc_id else None
+        existing_type = (existing or {}).get("type")
+        if existing is not None and data.get("type") and existing_type and existing_type != data["type"]:
+            errors.append(f"{doc_id} already exists as {existing_type}, but the file says {data['type']}")
+        return {
+            "errors": errors,
+            "exists": existing is not None,
+            "existingType": existing_type,
+            "foreignDocumentName": foreign_document_name,
+        }
 
     def js_upsert(self, arg):
         document_name = arg["documentName"]
@@ -974,7 +1519,7 @@ class FoundryStandIn:
             embedded = data.pop(embedded_key, []) or []
         for name, coll in self.docs.items():
             if name != document_name and data["_id"] in coll:
-                return {"error": f"{data['_id']} istnieje jako {name}, plik mówi {document_name}", "stepsDone": []}
+                return {"error": f"{data['_id']} already exists as {name}, but the file says {document_name}", "stepsDone": []}
         folder = arg.get("folder")
         if folder:
             if not any(item["name"] == folder and item["type"] == document_name for item in self.folders):
@@ -998,7 +1543,7 @@ class FoundryStandIn:
         doc = coll[data["_id"]]
         if data.get("type") and doc.get("type") != data["type"]:
             return {
-                "error": f"{data['_id']} istnieje jako {doc.get('type')}, plik mówi {data['type']}",
+                "error": f"{data['_id']} already exists as {doc.get('type')}, but the file says {data['type']}",
                 "stepsDone": [],
             }
         for key, value in data.items():
@@ -1039,7 +1584,7 @@ class FoundryStandIn:
     def js_get(self, arg):
         doc = self.docs[arg["documentName"]].get(arg["id"])
         if not doc:
-            return {"error": "Nie znaleziono dokumentu"}
+            return {"error": "Document not found"}
         return {"data": json.loads(json.dumps(doc))}
 
     def js_agent_state(self, doc_id):

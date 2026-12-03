@@ -1,10 +1,11 @@
-"""CLI i sesja przeglądarki dla prepu świata Foundry."""
+"""CLI and browser session for Foundry world prep."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import base64
+import glob
 import json
 import os
 import sys
@@ -61,7 +62,7 @@ def resource_path(name: str) -> Path:
     for candidate in (Path.cwd() / name, Path(__file__).resolve().parent / name):
         if candidate.exists():
             return candidate
-    raise logic.EnvError(f"Brak pliku {name}. Uruchom komendę z katalogu narzędzia.")
+    raise logic.EnvError(f"Missing file {name}. Run the command from the tool directory.")
 
 
 async def publish_assets(session, assets_dir: Path, index_path: Path) -> list[str]:
@@ -86,7 +87,7 @@ async def publish_assets(session, assets_dir: Path, index_path: Path) -> list[st
         )
         if not result or result.get("error"):
             raise logic.EnvError(
-                f"Nie udało się wysłać {item['path']}: {(result or {}).get('error') or 'brak odpowiedzi'}"
+                f"Could not upload {item['path']}: {(result or {}).get('error') or 'no response'}"
             )
         index[item["path"]] = {"size": item["size"], "mtime": item["mtime"]}
         logic.save_upload_index(index_path, index)
@@ -102,6 +103,38 @@ def display_path(path: Path) -> str:
         return path.as_posix()
 
 
+def configure_stdio(stdout=None, stderr=None) -> None:
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    for stream in (out, err):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            # encoding= alone resets errors to "strict"; keep the current mode
+            # (stderr defaults to "backslashreplace"). newline="\n" stops the
+            # Windows wrapper from turning those LF writes into CRLF.
+            stream.reconfigure(
+                encoding="utf-8",
+                errors=getattr(stream, "errors", None) or "strict",
+                newline="\n",
+            )
+
+
+def expand_file_args(files: list[str]) -> list[Path]:
+    paths: list[Path] = []
+    for item in files:
+        candidate = Path(item)
+        if candidate.exists() or not glob.has_magic(item):
+            paths.append(candidate)
+            continue
+        matches = sorted(
+            (Path(found) for found in glob.glob(item, recursive=True) if Path(found).is_file()),
+            key=lambda p: p.as_posix(),
+        )
+        if not matches:
+            raise UserError(f"No files match the pattern: {item}")
+        paths.extend(matches)
+    return paths
+
+
 def log(message: str) -> None:
     print(message, file=sys.stderr)
 
@@ -113,7 +146,7 @@ def emit(payload: dict) -> None:
 def load_settings() -> Settings:
     from dotenv import load_dotenv
 
-    load_dotenv(project_root() / ".env")
+    load_dotenv(project_root() / ".env", encoding="utf-8-sig")
     url = os.environ.get("FOUNDRY_URL", "http://127.0.0.1:30000").rstrip("/")
     user = os.environ.get("FOUNDRY_USER", "Prep")
     password = os.environ.get("FOUNDRY_PASSWORD", "")
@@ -130,12 +163,12 @@ def load_settings() -> Settings:
 def doctor_warnings(foundry: str, system: str, console_errors: int) -> list[str]:
     warnings = []
     if not str(foundry).startswith("14."):
-        warnings.append(f"Foundry {foundry} nie jest z linii 14.x")
+        warnings.append(f"Foundry {foundry} is not a 14.x version")
     if system != "deltagreen 2.0.1":
-        warnings.append(f"System {system} różni się od deltagreen 2.0.1")
+        warnings.append(f"System {system} is not deltagreen 2.0.1")
     if console_errors > 0:
         warnings.append(
-            f"Konsola: {console_errors} błędów (WebGL Dice So Nice w headless jest spodziewany)"
+            f"Console: {console_errors} errors (a WebGL error from Dice So Nice is expected in headless mode)"
         )
     return warnings
 
@@ -190,13 +223,13 @@ class FoundrySession:
             try:
                 paths = await self.dump_artifacts()
             except Exception as dump_error:
-                log(f"Nie udało się zapisać diagnostyki: {dump_error}")
+                log(f"Could not save diagnostics: {dump_error}")
         try:
             await self.close()
         except Exception as close_error:
-            log(f"Nie udało się zamknąć przeglądarki: {close_error}")
+            log(f"Could not close the browser: {close_error}")
         if paths:
-            log("Zapis diagnostyczny: " + ", ".join(str(path) for path in paths))
+            log("Diagnostics saved: " + ", ".join(str(path) for path in paths))
 
     async def _launch(self):
         errors = []
@@ -206,7 +239,7 @@ class FoundrySession:
                 return await self._playwright.chromium.launch(headless=True, **kwargs)
             except Exception as exc:
                 errors.append(str(exc))
-        raise logic.EnvError("Nie udało się uruchomić Chromium. " + " | ".join(errors))
+        raise logic.EnvError("Could not start Chromium. " + " | ".join(errors))
 
     def _on_console(self, msg) -> None:
         if msg.type in {"error", "warning"}:
@@ -228,28 +261,28 @@ class FoundrySession:
         try:
             await self.page.goto(f"{url}/join", wait_until="domcontentloaded", timeout=30_000)
         except Exception as exc:
-            raise logic.EnvError(f"Foundry nie odpowiada pod {url}.") from exc
+            raise logic.EnvError(f"Foundry does not respond at {url}.") from exc
         from urllib.parse import urlparse
 
         path = urlparse(self.page.url).path.rstrip("/")
         if not path.endswith("/join"):
             raise logic.EnvError(
-                f"Świat nie jest uruchomiony (przekierowanie na {self.page.url}). "
-                f"Wejdź na {url} i zrób Launch World."
+                f"The world is not running (redirected to {self.page.url}). "
+                f"Open {url} and click Launch World."
             )
         try:
             await self.page.wait_for_function("() => window.game?.users?.size > 0", timeout=30_000)
         except Exception as exc:
-            raise logic.EnvError(f"Foundry nie odpowiada pod {url}.") from exc
+            raise logic.EnvError(f"Foundry does not respond at {url}.") from exc
         try:
             result = await self.evaluate(
                 "LOGIN",
                 {"userName": self.settings.user, "password": self.settings.password},
             )
         except Exception as exc:
-            raise logic.EnvError(f"Logowanie nie powiodło się: {exc}") from exc
+            raise logic.EnvError(f"Login failed: {exc}") from exc
         if not result or not result.get("ok"):
-            raise logic.EnvError((result or {}).get("error") or "Logowanie nie powiodło się")
+            raise logic.EnvError((result or {}).get("error") or "Login failed")
         try:
             await self.page.goto(
                 logic.game_url(url, result.get("redirect")),
@@ -258,7 +291,7 @@ class FoundrySession:
             )
             await self.page.wait_for_function("() => window.game?.ready === true", timeout=120_000)
         except Exception as exc:
-            raise logic.EnvError("Świat nie doszedł do game.ready.") from exc
+            raise logic.EnvError("The world did not reach game.ready.") from exc
         self.startup_seconds = round(time.monotonic() - self.started, 1)
 
     async def dump_artifacts(self) -> list[Path]:
@@ -268,7 +301,7 @@ class FoundrySession:
         stem = directory / f"{stamp}-{self.command}"
         paths = []
         log_path = stem.with_suffix(".log")
-        log_path.write_text("\n".join(self.console) + ("\n" if self.console else ""), encoding="utf-8")
+        log_path.write_text("\n".join(self.console) + ("\n" if self.console else ""), encoding="utf-8", newline="\n")
         paths.append(log_path)
         if self.page is not None:
             png = stem.with_suffix(".png")
@@ -277,7 +310,7 @@ class FoundrySession:
                 paths.append(png)
             except Exception as exc:
                 self.console.append(f"[screenshot] {exc}")
-                log_path.write_text("\n".join(self.console) + "\n", encoding="utf-8")
+                log_path.write_text("\n".join(self.console) + "\n", encoding="utf-8", newline="\n")
         return paths
 
     async def close(self) -> None:
@@ -324,7 +357,7 @@ def prepare_apply_paths(paths: list[Path], assets_dir: Path) -> list[Prepared]:
                     Prepared(
                         file=label,
                         document=None,
-                        early=logic.apply_result(label, status="error", reason=f"Nie udało się zapisać _id: {exc}"),
+                        early=logic.apply_result(label, status="error", reason=f"Could not write _id to the file: {exc}"),
                     )
                 )
                 continue
@@ -384,8 +417,9 @@ async def apply_one(
     data = job.document["data"]
     warnings = list(extra_warnings)
     validated = await session.evaluate("VALIDATE", {"documentName": document_name, "data": data})
-    if validated.get("errors"):
-        return logic.apply_result(job.file, status="error", reason="; ".join(validated["errors"]), warnings=warnings)
+    validation_errors = logic.validation_errors(document_name, data, validated)
+    if validation_errors:
+        return logic.apply_result(job.file, status="error", reason="; ".join(validation_errors), warnings=warnings)
 
     pre_frames = None
     if document_name == "Actor" and data.get("type") == "vehicle":
@@ -457,6 +491,11 @@ async def apply_one(
     )
 
 
+async def guard_session(session, allow_gm: bool) -> list[str]:
+    users = await session.evaluate("OTHER_USERS")
+    return logic.guard_from_users(users, allow_gm)
+
+
 async def apply_in_session(
     session,
     jobs: list[ApplyJob],
@@ -467,8 +506,7 @@ async def apply_in_session(
     poll_interval: float,
     settle_seconds: float,
 ) -> list[dict]:
-    users = await session.evaluate("OTHER_USERS")
-    warnings = logic.guard_from_users(users, allow_gm)
+    warnings = await guard_session(session, allow_gm)
     results: list[dict] = []
     wrote = False
     try:
@@ -492,12 +530,9 @@ async def apply_in_session(
             if job.file in done:
                 continue
             results.append(logic.apply_result(job.file, status="error", reason=str(exc), warnings=warnings))
-        if not wrote:
-            error = logic.EnvError(str(exc), results)
-            raise error from exc
-    finally:
-        if settle_seconds and wrote:
-            await asyncio.sleep(settle_seconds)
+        raise logic.EnvError(str(exc), results) from exc
+    if settle_seconds and wrote:
+        await asyncio.sleep(settle_seconds)
     return results
 
 
@@ -523,7 +558,7 @@ async def check_in_session(session, paths: list[Path], assets_dir: Path) -> list
             "VALIDATE",
             {"documentName": document["documentName"], "data": data},
         )
-        errors = list(remote.get("errors") or [])
+        errors = logic.validation_errors(document["documentName"], data, remote)
         ok = not errors
         will_be = None
         if ok:
@@ -551,13 +586,13 @@ def post_chat(body: dict, url: str, api_key: str | None) -> str:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise UserError(f"Model odrzucił żądanie ({exc.code}): {detail}") from exc
+        raise UserError(f"The model rejected the request ({exc.code}): {detail}") from exc
     except URLError as exc:
-        raise UserError(f"Model nie odpowiada pod {url}. {exc}") from exc
+        raise UserError(f"The model does not respond at {url}. {exc}") from exc
     try:
         content = payload["choices"][0]["message"].get("content") or ""
     except (KeyError, IndexError, TypeError) as exc:
-        raise UserError(f"Nieoczekiwana odpowiedź modelu: {payload}") from exc
+        raise UserError(f"Unexpected model response: {payload}") from exc
     return content
 
 
@@ -576,14 +611,14 @@ async def run_generate(
     artifacts_dir: Path,
 ) -> int:
     if out.exists() and not overwrite:
-        log(f"Plik już istnieje: {out}. Użyj --overwrite.")
+        log(f"File already exists: {out}. Use --overwrite.")
         return 1
     schema_document = "JournalEntryPage" if document_name == "JournalEntry" else document_name
     schema = await session.evaluate("SCHEMA", {"documentName": schema_document, "type": type_name})
     if schema.get("error"):
         raise UserError(schema["error"])
     example_name = {"Actor": "npc.json", "Item": "tome.json", "JournalEntry": "handout.json"}[document_name]
-    example = json.loads((project_root() / "examples" / example_name).read_text(encoding="utf-8"))
+    example = json.loads((project_root() / "examples" / example_name).read_text(encoding="utf-8-sig"))
     rules = logic.rules_from_agents(project_root() / "AGENTS.md")
     messages = logic.initial_messages(
         rules=rules,
@@ -601,33 +636,34 @@ async def run_generate(
         try:
             document = logic.extract_json_object(last_raw)
         except (ValueError, json.JSONDecodeError) as exc:
-            last_errors = [f"Nie da się odczytać JSON: {exc}"]
+            last_errors = [f"Cannot parse JSON: {exc}"]
             messages.append({"role": "assistant", "content": last_raw})
             messages.append({"role": "user", "content": "Errors:\n" + "\n".join(last_errors)})
             continue
         errors = []
         if document.get("documentName") != document_name:
-            errors.append(f"documentName ma być {document_name}")
+            errors.append(f"documentName must be {document_name}")
         data = document.get("data") if isinstance(document.get("data"), dict) else {}
         if data.get("name") != name:
-            errors.append(f"data.name ma być {name}")
+            errors.append(f"data.name must be {name}")
         if document_name != "JournalEntry" and data.get("type") != type_name:
-            errors.append(f"data.type ma być {type_name}")
+            errors.append(f"data.type must be {type_name}")
         if not errors:
             local = logic.local_check_document(document, assets_dir=assets_dir, file_label=str(out))
             errors.extend(local["errors"])
             if not errors and local["document"] is not None:
+                temp_data = logic.with_temporary_ids(local["document"]["data"])
                 remote = await session.evaluate(
                     "VALIDATE",
                     {
                         "documentName": document["documentName"],
-                        "data": logic.with_temporary_ids(local["document"]["data"]),
+                        "data": temp_data,
                     },
                 )
-                errors.extend(remote.get("errors") or [])
+                errors.extend(logic.validation_errors(document["documentName"], temp_data, remote))
         if not errors:
             logic.write_json_atomic(out, document)
-            log(f"Zapisano {out}")
+            log(f"Saved {out}")
             return 0
         last_errors = errors
         messages.append({"role": "assistant", "content": last_raw})
@@ -640,8 +676,8 @@ async def run_generate(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     artifact = artifacts_dir / f"{stamp}-generate.json"
-    artifact.write_text(last_raw, encoding="utf-8")
-    log(f"Po 3 próbach dalej są błędy. Ostatnia wersja: {artifact}")
+    artifact.write_text(last_raw, encoding="utf-8", newline="\n")
+    log(f"Still failing after 3 attempts. Last version: {artifact}")
     for item in last_errors:
         log(item)
     return 1
@@ -696,6 +732,7 @@ async def smoke_in_session(
     poll_timeout: float = 15.0,
     poll_interval: float = 0.25,
 ) -> dict:
+    await guard_session(session, allow_gm)
     work_dir.mkdir(parents=True, exist_ok=True)
     assets = work_dir / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -727,11 +764,11 @@ async def smoke_in_session(
                 "pages": [
                     {
                         "_id": ids["text"],
-                        "name": "Treść",
+                        "name": "Text",
                         "type": "text",
                         "text": {"content": "<p>Smoke.</p>", "format": 1},
                     },
-                    {"_id": ids["image"], "name": "Skan", "type": "image", "src": "prep/smoke.png"},
+                    {"_id": ids["image"], "name": "Scan", "type": "image", "src": "prep/smoke.png"},
                 ],
             },
         },
@@ -746,7 +783,7 @@ async def smoke_in_session(
                 "tokenVision": False,
                 "fog": {"mode": 0},
                 "ownership": {"default": 2},
-                "levels": [{"name": "Tło", "background": {"src": "prep/smoke.png"}}],
+                "levels": [{"name": "Background", "background": {"src": "prep/smoke.png"}}],
             },
         },
     }
@@ -827,11 +864,11 @@ async def smoke_in_session(
         checked = logic.local_check_document(poisoned, assets_dir=assets, file_label="agent.json")
         again = await _fetch(session, "Actor", ids["agent"])
         if checked["ok"] or not any("Unarmed Attack" in error for error in checked["errors"]):
-            rows.append(_row(7, "system item rejected", "FAIL", "check wpuścił Unarmed Attack"))
+            rows.append(_row(8, "system item rejected", "FAIL", "check let Unarmed Attack through"))
         elif len(_unarmed(again)) != 1:
-            rows.append(_row(7, "system item rejected", "FAIL", "świat się zmienił"))
+            rows.append(_row(8, "system item rejected", "FAIL", "the world changed"))
         else:
-            rows.append(_row(7, "system item rejected", "PASS", "check odrzucił Unarmed Attack, świat bez zmian"))
+            rows.append(_row(8, "system item rejected", "PASS", "check rejected Unarmed Attack, world unchanged"))
 
         npc_doc = json.loads(paths["npc"].read_text(encoding="utf-8"))
         npc_doc["data"].setdefault("items", []).append(
@@ -864,7 +901,7 @@ async def smoke_in_session(
         npc = await _fetch(session, "Actor", ids["npc"])
         rows.append(_judge_partial(partial, repaired, npc, ids["weapon"], ids["weapon2"]))
     except UserError as exc:
-        rows.append(_row(len(rows) + 1, "przerwane", "FAIL", str(exc)))
+        rows.append(_row(len(rows) + 1, "aborted", "FAIL", str(exc)))
     finally:
         if not keep:
             documents = [
@@ -878,7 +915,7 @@ async def smoke_in_session(
             try:
                 await session.evaluate("DELETE_CREATED", {"documents": documents, "folderName": SMOKE_FOLDER})
             except Exception as exc:
-                rows.append(_row(9, "cleanup", "FAIL", str(exc)))
+                rows.append(_row(10, "cleanup", "FAIL", str(exc)))
     report = {"ok": all(row["status"] != "FAIL" for row in rows), "results": rows}
     _print_smoke(report)
     return report
@@ -897,7 +934,7 @@ def _smoke_actor(name: str, type_name: str, doc_id: str, items: list | None = No
 
 def _status_detail(result: dict | None) -> str:
     if result is None:
-        return "brak wyniku apply"
+        return "no apply result"
     if result["status"] == "ok":
         return "ok"
     return f"{result['status']}: {result.get('reason')}"
@@ -912,37 +949,37 @@ def _judge_agent(result: dict | None, actor: dict) -> dict:
     ]
     linked = ((actor.get("prototypeToken") or {}).get("actorLink") is True)
     if result and result["status"] == "ok" and len(attacks) == 1 and len(flagged) == 1 and linked:
-        return _row(1, "agent", "PASS", "jeden Unarmed Attack i actorLink")
+        return _row(1, "agent", "PASS", "one Unarmed Attack and actorLink")
     return _row(
         1,
         "agent",
         "FAIL",
-        f"{_status_detail(result)}; ataki={len(attacks)}; flagi={len(flagged)}; actorLink={linked}",
+        f"{_status_detail(result)}; attacks={len(attacks)}; flags={len(flagged)}; actorLink={linked}",
     )
 
 
 def _judge_tome(result: dict | None, item: dict) -> dict:
     if result and result["status"] == "ok" and item.get("img") == TOME_IMG:
-        return _row(2, "tome", "PASS", "ikona tomu z hooka")
+        return _row(2, "tome", "PASS", "tome icon set by the hook")
     return _row(2, "tome", "FAIL", f"{_status_detail(result)}; img={item.get('img')}")
 
 
 def _judge_npc(result: dict | None, actor: dict, weapon_id: str) -> dict:
     weapons = [item for item in actor.get("items") or [] if item.get("_id") == weapon_id]
     if not weapons:
-        return _row(3, "npc", "FAIL", f"brak broni {weapon_id}")
+        return _row(3, "npc", "FAIL", f"weapon {weapon_id} missing")
     if len(actor.get("items") or []) != 1:
         ids = [item.get("_id") for item in actor.get("items") or []]
-        return _row(3, "npc", "FAIL", f"NPC ma {len(ids)} przedmiotów zamiast 1: {ids}")
+        return _row(3, "npc", "FAIL", f"NPC has {len(ids)} items instead of 1: {ids}")
     if _unarmed(actor):
-        return _row(3, "npc", "FAIL", "NPC dostał Unarmed Attack")
+        return _row(3, "npc", "FAIL", "NPC got an Unarmed Attack")
     img = weapons[0].get("img")
     base = _status_detail(result)
     if result is None or result["status"] != "ok":
         return _row(3, "npc", "FAIL", base)
     if img == WEAPON_IMG:
-        return _row(3, "npc", "PASS", "id broni zgodne, ikona z hooka")
-    return _row(3, "npc", "WARN", f"hook nie ustawił ikony broni w aktorze (img={img})")
+        return _row(3, "npc", "PASS", "weapon id matches, icon set by the hook")
+    return _row(3, "npc", "WARN", f"the hook did not set the weapon icon on the actor (img={img})")
 
 
 def _judge_vehicle(result: dict | None, actor: dict) -> dict:
@@ -950,12 +987,12 @@ def _judge_vehicle(result: dict | None, actor: dict) -> dict:
     flag = ((actor.get("flags") or {}).get("deltagreen") or {}).get("DefaultVehicleArmorAdded") is True
     cleaned = (result or {}).get("cleanedWorldItems") or []
     if result and result["status"] == "ok" and len(frames) == 1 and flag and len(cleaned) == 1:
-        return _row(4, "vehicle", "PASS", "jedna rama i sprzątnięty przedmiot świata")
+        return _row(4, "vehicle", "PASS", "one frame, extra world item removed")
     return _row(
         4,
         "vehicle",
         "FAIL",
-        f"{_status_detail(result)}; ramy={len(frames)}; flaga={flag}; cleaned={len(cleaned)}",
+        f"{_status_detail(result)}; frames={len(frames)}; flag={flag}; cleaned={len(cleaned)}",
     )
 
 
@@ -964,8 +1001,8 @@ def _judge_handout(result: dict | None, journal: dict) -> dict:
     kinds = [page.get("type") for page in pages]
     src = next((page.get("src") for page in pages if page.get("type") == "image"), None)
     if result and result["status"] == "ok" and kinds == ["text", "image"] and src == "prep/smoke.png":
-        return _row(5, "handout", "PASS", "dwie strony, src zgodny")
-    return _row(5, "handout", "FAIL", f"{_status_detail(result)}; typy={kinds}; src={src}")
+        return _row(5, "handout", "PASS", "two pages, src matches")
+    return _row(5, "handout", "FAIL", f"{_status_detail(result)}; types={kinds}; src={src}")
 
 
 def _judge_scene(result: dict | None, scene: dict) -> dict:
@@ -983,13 +1020,13 @@ def _judge_scene(result: dict | None, scene: dict) -> dict:
         and size == (1, 1)
     )
     if ok:
-        return _row(10, "scene", "PASS", "jeden poziom z tłem, wymiary z obrazu, miniatura")
+        return _row(6, "scene", "PASS", "one level with a background, size from the image, thumbnail set")
     return _row(
-        10,
+        6,
         "scene",
         "FAIL",
-        f"{_status_detail(result)}; poziomy={len(levels)}; initialLevel={scene.get('initialLevel')}; "
-        f"src={src}; thumb={scene.get('thumb')}; wymiary={size}",
+        f"{_status_detail(result)}; levels={len(levels)}; initialLevel={scene.get('initialLevel')}; "
+        f"src={src}; thumb={scene.get('thumb')}; size={size}",
     )
 
 
@@ -999,12 +1036,12 @@ def _judge_reapply(results: list[dict], before: dict, after: dict, attacks: int,
     bad = [item for item in results if item["status"] != "ok" or item["action"] != "updated"]
     counts_ok = before == after and attacks == 1 and frames == 1 and cleaned == []
     if not bad and counts_ok:
-        return _row(6, "reapply", "PASS", "updated, liczby bez zmian, brak nowych ram świata")
+        return _row(7, "reapply", "PASS", "updated, counts unchanged, no new world frames")
     return _row(
-        6,
+        7,
         "reapply",
         "FAIL",
-        f"błędy={len(bad)}; przed={before}; po={after}; ataki={attacks}; ramy={frames}; cleaned={len(cleaned)}",
+        f"errors={len(bad)}; before={before}; after={after}; attacks={attacks}; frames={frames}; cleaned={len(cleaned)}",
     )
 
 
@@ -1012,49 +1049,49 @@ def _judge_partial(partial: dict, repaired: dict, actor: dict, first_id: str, se
     ids = [item.get("_id") for item in actor.get("items") or []]
     once = ids.count(first_id) == 1 and ids.count(second_id) == 1 and len(ids) == 2
     if partial["status"] == "partial" and repaired["status"] == "ok" and once:
-        return _row(8, "partial", "PASS", "najpierw partial, potem obie bronie po razie")
+        return _row(9, "partial", "PASS", "partial first, then each weapon exactly once")
     return _row(
-        8,
+        9,
         "partial",
         "FAIL",
-        f"partial={partial['status']}; potem={repaired['status']}; ids={ids}",
+        f"partial={partial['status']}; then={repaired['status']}; ids={ids}",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prep",
-        description="Prep świata Foundry przez przeglądarkę headless.",
+        description="Prepare a Foundry world through a headless browser.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("doctor", help="Sprawdź świat, użytkownika i konsolę")
+    sub.add_parser("doctor", help="Check the world, the user, and the console")
 
-    schema = sub.add_parser("schema", help="Domyślne dane typu dokumentu")
+    schema = sub.add_parser("schema", help="Show the default data of a document type")
     schema.add_argument("document_name", choices=["Actor", "Item", "JournalEntryPage", "Scene", "Level"])
     schema.add_argument("type_name")
 
-    listing = sub.add_parser("list", help="Lista dokumentów w świecie")
+    listing = sub.add_parser("list", help="List documents in the world")
     listing.add_argument("document_name", choices=list(logic.DOCUMENT_NAMES))
     listing.add_argument("--folder", default=None)
     listing.add_argument("--type", dest="type_name", default=None)
 
-    get = sub.add_parser("get", help="toObject dokumentu po pliku albo UUID")
+    get = sub.add_parser("get", help="Show a document's toObject, by file or UUID")
     get.add_argument("target")
 
-    check = sub.add_parser("check", help="Sprawdź pliki bez zapisu")
+    check = sub.add_parser("check", help="Check files without writing anything")
     check.add_argument("files", nargs="+")
 
-    apply = sub.add_parser("apply", help="Zapisz pliki do świata")
+    apply = sub.add_parser("apply", help="Write files to the world")
     apply.add_argument("files", nargs="+")
     apply.add_argument("--allow-gm", action="store_true")
     apply.add_argument("--debug-fail-after", choices=["update", "createEmbedded", "updateEmbedded"])
 
-    smoke = sub.add_parser("smoke", help="Test łańcucha na żywym świecie")
+    smoke = sub.add_parser("smoke", help="End-to-end test on a live world")
     smoke.add_argument("--keep", action="store_true")
     smoke.add_argument("--allow-gm", action="store_true")
 
-    generate = sub.add_parser("generate", help="Ułóż plik prepu lokalnym modelem")
+    generate = sub.add_parser("generate", help="Draft a prep file with a local model")
     generate.add_argument("document_name", choices=["Actor", "Item", "JournalEntry"])
     generate.add_argument("type_name")
     generate.add_argument("--name", required=True)
@@ -1117,16 +1154,16 @@ async def _command_get(settings: Settings, target: str) -> int:
     payload: dict
     if path.suffix == ".json" or path.exists():
         if not path.is_file():
-            raise UserError(f"Nie ma pliku {target}")
+            raise UserError(f"File not found: {target}")
         try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise UserError(f"Niepoprawny JSON: {exc}") from exc
+            document = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise UserError(f"Invalid JSON: {exc}") from exc
         if not isinstance(document, dict) or document.get("documentName") not in logic.DOCUMENT_NAMES:
-            raise UserError("documentName musi być Actor, Item, JournalEntry albo Scene")
+            raise UserError("documentName must be Actor, Item, JournalEntry, or Scene")
         doc_id = (document.get("data") or {}).get("_id")
         if not logic.is_valid_id(doc_id):
-            raise UserError("Plik nie ma _id. Najpierw uruchom apply.")
+            raise UserError("The file has no _id. Run apply first.")
         payload = {"documentName": document["documentName"], "id": doc_id}
     else:
         payload = {"uuid": target}
@@ -1139,8 +1176,13 @@ async def _command_get(settings: Settings, target: str) -> int:
 
 
 async def _command_check(settings: Settings, files: list[str]) -> int:
-    paths = [Path(item) for item in files]
+    paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
+    asset_errors = logic.asset_path_errors(assets)
+    if asset_errors:
+        for path in paths:
+            emit(logic.check_result(display_path(path), ok=False, errors=asset_errors, missing_ids=[], will_be=None))
+        return 1
     if not any(logic.local_check(path, assets)["ok"] for path in paths):
         results = await check_in_session(_NullSession(), paths, assets)
     else:
@@ -1153,27 +1195,39 @@ async def _command_check(settings: Settings, files: list[str]) -> int:
 
 class _NullSession:
     async def evaluate(self, name, arg=None):
-        raise logic.EnvError("Sesja przeglądarki nie jest otwarta")
+        raise logic.EnvError("The browser session is not open")
 
 
 async def _command_apply(settings: Settings, files: list[str], allow_gm: bool, fail_after: str | None) -> int:
-    paths = [Path(item) for item in files]
+    paths = expand_file_args(files)
     assets = project_root() / "content" / "assets"
+    asset_errors = logic.asset_path_errors(assets)
+    if asset_errors:
+        for path in paths:
+            emit(logic.apply_result(display_path(path), status="error", reason="; ".join(asset_errors)))
+        return 1
     prepared = prepare_apply_paths(paths, assets)
     jobs = [ApplyJob(item.file, item.document) for item in prepared if item.document is not None]
     results_by_file: dict[str, dict] = {}
     if jobs:
         async with FoundrySession("apply", settings) as session:
+            await guard_session(session, allow_gm)
             await publish_assets(session, assets, project_root() / "artifacts" / "asset-index.json")
-            applied = await apply_in_session(
-                session,
-                jobs,
-                allow_gm=allow_gm,
-                fail_after=fail_after,
-                poll_timeout=15,
-                poll_interval=0.25,
-                settle_seconds=1,
-            )
+            try:
+                applied = await apply_in_session(
+                    session,
+                    jobs,
+                    allow_gm=allow_gm,
+                    fail_after=fail_after,
+                    poll_timeout=15,
+                    poll_interval=0.25,
+                    settle_seconds=1,
+                )
+            except logic.EnvError as exc:
+                by_file = {item["file"]: item for item in exc.results}
+                if all(job.file in by_file for job in jobs):
+                    exc.results = [item.early or by_file[item.file] for item in prepared]
+                raise
         results_by_file = {item["file"]: item for item in applied}
     exit_code = 0
     for item in prepared:
@@ -1199,10 +1253,10 @@ async def _command_smoke(settings: Settings, keep: bool, allow_gm: bool) -> int:
 
 async def _command_generate(settings: Settings, args) -> int:
     if not settings.llm_url or not settings.llm_model:
-        raise UserError("Ustaw LLM_URL i LLM_MODEL w .env")
+        raise UserError("Set LLM_URL and LLM_MODEL in .env")
     out = Path(args.out)
     if out.exists() and not args.overwrite:
-        raise UserError(f"Plik już istnieje: {out}. Użyj --overwrite.")
+        raise UserError(f"File already exists: {out}. Use --overwrite.")
     assets = project_root() / "content" / "assets"
     async with FoundrySession("generate", settings) as session:
         return await run_generate(
@@ -1239,10 +1293,11 @@ async def async_main(argv: list[str] | None = None) -> int:
         return await _command_smoke(settings, args.keep, args.allow_gm)
     if args.command == "generate":
         return await _command_generate(settings, args)
-    raise UserError(f"Nieznana komenda {args.command}")
+    raise UserError(f"Unknown command {args.command}")
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     try:
         return asyncio.run(async_main(argv))
     except logic.EnvError as exc:
@@ -1254,11 +1309,11 @@ def main(argv: list[str] | None = None) -> int:
         log(str(exc))
         return 1
     except KeyboardInterrupt:
-        log("Przerwano.")
+        log("Interrupted.")
         return 1
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
-        log(f"Nieoczekiwany błąd: {type(exc).__name__}: {exc}")
+        log(f"Unexpected error: {type(exc).__name__}: {exc}")
         return 2
 
 

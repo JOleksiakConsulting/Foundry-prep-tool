@@ -3,12 +3,17 @@
 There are many bad use-cases for AI in RPGs. This, I hope, is an example of a good usage. After you've done all the hard preparation, let AI do the legwork and upload it to your Foundry.
 
 The tool writes actors, items, handouts, and scenes to a running Foundry VTT world. One JSON file is one document. The tool opens Foundry in Chromium with no window - an "invisible" browser. The tool uses the game API and system hooks.
-The tool's messages, error texts, and CLI help are in Polish for now. The documentation, `AGENTS.md`, and the prompts that `generate` sends to the model are in English.
 
-The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Other systems are not supported.
+The tool is tested with Foundry 14 and the Delta Green system 2.0.1. Foundry 13 and the Delta Green system version 1.6.6 or 1.7.0 might work for actors (Agents, NPCs, monsters, vehicles) and handouts, but it will not work for Scenes.
 
 The world must be on. In Foundry, do Launch World. Do not edit the database files (`*.ldb`, `*.log`, `MANIFEST`).
 It should also work with Forge. The Forge Terms of Service prohibits scripts that simulate activity to keep a server from idling. I believe this project does not do that - it doesn't keep the server alive all the time and it runs only when told to. However, use it at your own risk. I take no responsibility if The Forge cancels your subscription.
+
+## Download
+
+Get this folder onto your computer (e.g. by cloning this repo), then open it in your assistant. The assistant can clone the repository for you if you don't know how. Paste the address of this project page and tell it to clone the repository and follow this file.
+
+To download it yourself, click the green **Code** button at the top of the project page and choose **Download ZIP**. Unpack the archive and open the folder it contains. In Cursor, open the folder. In Claude Desktop, attach it. In Codex, make it the local project.
 
 <details>
 <summary><strong>Install tools before you start</strong></summary>
@@ -113,7 +118,7 @@ LLM_MODEL=gemma4
 LLM_API_KEY=
 ```
 
-Any server that speaks this API is fine: llama.cpp, Ollama (`http://127.0.0.1:11434/v1`), LM Studio, and others. `LLM_MODEL` is the name that server expects.
+Any server that speaks this API is fine: llama.cpp, Ollama (`http://127.0.0.1:11434/v1`), LM Studio, and others. `LLM_MODEL` is the name that server expects. Consider whether your local LLM should have thinking turned off, e.g. in llama.cpp `--reasoning-budget 0`.
 
 A remote server works the same way. For [OpenRouter](https://openrouter.ai/):
 
@@ -145,6 +150,10 @@ Put your files in `content/`. Git ignores this directory, apart from dummy files
 A scene file holds only the background. Put one level in `levels`. `apply` reads the image and writes `width` and `height`. The example scene sets `grid.type` to 0, `tokenVision` to false, `fog.mode` to 0, and `ownership.default` to 2. The Foundry default values are for a battle map. With those values, players see a black screen. Do not put walls, lights, or tokens in the file. Make those objects in Foundry. `check` rejects them.
 
 Put images in `content/assets/`. `apply` uploads the images to the `prep/` folder in the world data. In JSON, start the path with `prep/`. The file `content/assets/handouts/list.jpg` is `"src": "prep/handouts/list.jpg"`. If that file is already on the server and the local file is not changed, `apply` does not upload it again.
+
+`check` and `apply` validate names throughout `content/assets/` before opening the browser or writing IDs. This includes unused files, hidden files, and empty folders. Names must be compatible with Windows on every operating system: no reserved names such as `CON.png`, forbidden characters such as `?` or `*`, trailing dots or spaces, or components longer than 255 UTF-16 code units. Paths must not collide after Unicode NFC normalization and case folding (for example, `Map/` and `map/`). Polish letters and spaces within names are allowed. A missing assets directory is fine.
+
+Upload repeats this check before sending any files, including entries it normally skips. If validation fails, rename the file or folder and update any JSON references; the tool does not rename or silently skip invalid assets. These checks cover asset names, not other Foundry world data or total path-length limits at the destination.
 
 ```bash
 uv run prep check content/actors/night-guard.json
@@ -210,5 +219,5 @@ uv run prep generate Actor npc --name "Night Guard" --brief "night guard" --out 
 To run the tests with no live world:
 
 ```bash
-uv run -m unittest discover -s tests
+uv run -m unittest discover -s tests -b
 ```

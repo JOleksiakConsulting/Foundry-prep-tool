@@ -1,4 +1,4 @@
-"""Czysta logika prepu: pliki JSON, assety, porównanie, strażnik sesji."""
+"""Pure prep logic: JSON files, assets, comparison, session guard."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import os
 import re
 import secrets
 import string
+import time
+import unicodedata
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 ID_RE = re.compile(r"^[A-Za-z0-9]{16}$")
 ALPHABET = string.ascii_letters + string.digits
@@ -21,6 +23,10 @@ JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 
 SYSTEM_ITEM_NAMES = {"Unarmed Attack", "Vehicle Frame"}
 HTML_SUFFIXES = (".notes", ".description", ".handlerNotes", ".text.content")
 SECTION_RE = re.compile(r"^// @name ([A-Z0-9_]+)\s*$", re.MULTILINE)
+IGNORED_ASSET_FILES = {"thumbs.db", "desktop.ini"}
+WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"
+}
 
 
 class EnvError(Exception):
@@ -73,7 +79,7 @@ def check_result(file: str, *, ok: bool, errors: list, missing_ids: list, will_b
 
 
 def load_js(path: Path) -> dict[str, str]:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     matches = list(SECTION_RE.finditer(text))
     sections = {}
     for index, match in enumerate(matches):
@@ -85,11 +91,11 @@ def load_js(path: Path) -> dict[str, str]:
 
 def local_check(path: Path, assets_dir: Path) -> dict:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        return {"ok": False, "errors": [f"Niepoprawny JSON: {exc}"], "missingIds": [], "document": None}
+        return {"ok": False, "errors": [f"Invalid JSON: {exc}"], "missingIds": [], "document": None}
     if not isinstance(document, dict):
-        return {"ok": False, "errors": ["Plik JSON musi być obiektem"], "missingIds": [], "document": None}
+        return {"ok": False, "errors": ["The JSON file must be an object"], "missingIds": [], "document": None}
     return local_check_document(document, assets_dir=assets_dir, file_label=str(path))
 
 
@@ -99,45 +105,47 @@ def local_check_document(document: dict, *, assets_dir: Path, file_label: str) -
     missing: list[str] = []
     seen: set[str] = set()
     if not isinstance(document, dict):
-        return {"ok": False, "errors": ["Plik JSON musi być obiektem"], "missingIds": [], "document": None}
+        return {"ok": False, "errors": ["The JSON file must be an object"], "missingIds": [], "document": None}
     if "documentName" not in document or "data" not in document:
-        errors.append("Brak klucza documentName albo data")
+        errors.append("Missing key documentName or data")
     document_name = document.get("documentName")
     if document_name not in DOCUMENT_NAMES:
-        errors.append("documentName musi być Actor, Item, JournalEntry albo Scene")
+        errors.append("documentName must be Actor, Item, JournalEntry, or Scene")
     data = document.get("data")
     if not isinstance(data, dict):
-        errors.append("data musi być obiektem")
+        errors.append("data must be an object")
         return {"ok": False, "errors": errors, "missingIds": missing, "document": document}
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
-        errors.append("data.name jest puste")
+        errors.append("data.name is empty")
     folder = document.get("folder")
     if folder is not None and (not isinstance(folder, str) or not folder.strip()):
-        errors.append("folder musi być niepustą nazwą")
+        errors.append("folder must be a non-empty name")
     _note_id(data, "data", missing, errors, seen)
     for key in EMBEDDED_KEYS:
         entries = data.get(key)
         if entries is None:
             continue
         if not isinstance(entries, list):
-            errors.append(f"data.{key} musi być listą")
+            errors.append(f"data.{key} must be a list")
             continue
         for index, entry in enumerate(entries):
             path = f"data.{key}[{index}]"
             if not isinstance(entry, dict):
-                errors.append(f"{path} nie jest obiektem")
+                errors.append(f"{path} is not an object")
                 continue
             _note_id(entry, path, missing, errors, seen)
             if key == "items" and (reason := system_item_name(entry)):
-                errors.append(f"Przedmiot systemowy w pliku: {reason} ({path})")
+                errors.append(f"System item in the file: {reason} ({path})")
     if document_name == "Item" and (reason := system_item_name(data)):
-        errors.append(f"Przedmiot systemowy w pliku: {reason} (data)")
+        errors.append(f"System item in the file: {reason} (data)")
     for ref in iter_prep_refs(document):
-        resolved = resolve_prep_ref(assets_dir, ref)
-        if resolved is None or not resolved.is_file():
-            relative = ref[len("prep/") :]
-            errors.append(f"Brak pliku dla {ref} (oczekiwany w content/assets/{relative})")
+        _resolved, ref_error = check_prep_ref(assets_dir, ref)
+        if ref_error is not None:
+            errors.append(ref_error)
+    for image_ref in _iter_non_prep_image_fields(data):
+        if "\\" in image_ref:
+            errors.append(f"Image path must not contain a backslash (\\): {image_ref}")
     if document_name == "Scene":
         errors.extend(scene_errors(data, assets_dir))
     return {"ok": not errors, "errors": errors, "missingIds": missing, "document": document}
@@ -147,44 +155,48 @@ def scene_errors(data: dict, assets_dir: Path) -> list[str]:
     errors = []
     for key in SCENE_MANUAL_KEYS:
         if key in data:
-            errors.append(f"data.{key}: ściany, światła, tokeny i resztę sceny GM robi ręcznie w Foundry, nie w pliku")
+            errors.append(f"data.{key}: the GM makes walls, lights, tokens, and the rest of the scene by hand in Foundry, not in the file")
     if "background" in data:
         errors.append(
-            "data.background to w Foundry 14 przestarzały odczyt, nie pole sceny. Tło wpisz w data.levels[0].background.src"
+            "In Foundry 14, data.background is a deprecated getter, not a scene field. Put the background in data.levels[0].background.src"
         )
     if "thumb" in data:
-        errors.append("data.thumb ustawia apply, nie wpisuj go")
+        errors.append("apply sets data.thumb, do not write it")
     src = scene_background(data)
     if src is None:
-        errors.append("Scena ma mieć w data.levels dokładnie jeden poziom z background.src")
+        errors.append("A scene must have exactly one level with background.src in data.levels")
         return errors
     if not src.startswith("prep/"):
-        errors.append("data.levels[0].background.src musi być ścieżką prep/... do obrazu w content/assets/")
+        if not src.lower().startswith(("prep/", "prep\\")):
+            errors.append("data.levels[0].background.src must be a prep/... path to an image in content/assets/")
         return errors
     given = [key for key in ("width", "height") if key in data]
     for key in given:
         value = data[key]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-            errors.append(f"data.{key} musi być dodatnią liczbą całkowitą")
+            errors.append(f"data.{key} must be a positive integer")
     if errors:
         return errors
     if len(given) == 1:
-        errors.append("Podaj data.width i data.height razem albo żadnego, apply wpisze je z obrazu")
+        errors.append("Give both data.width and data.height or neither; apply fills them in from the image")
         return errors
     path = resolve_prep_ref(assets_dir, src)
     if path is None or not path.is_file():
         return errors
-    size = image_size(path)
+    size, fault = _image_file(path)
+    if fault is not None:
+        errors.append(f"Cannot read the size of {src}: {fault}")
+        return errors
     if size is None:
         if not given:
-            errors.append(f"Nie umiem odczytać wymiarów {src}. Wpisz data.width i data.height")
+            errors.append(f"Cannot read the size of {src}. Write data.width and data.height")
         return errors
     if given:
         image_ratio = size[0] / size[1]
         if abs(data["width"] / data["height"] - image_ratio) > 0.01 * image_ratio:
             errors.append(
-                f"data.width x data.height ({data['width']}x{data['height']}) ma inne proporcje "
-                f"niż obraz ({size[0]}x{size[1]}), tło się rozciągnie"
+                f"data.width x data.height ({data['width']}x{data['height']}) has a different aspect ratio "
+                f"than the image ({size[0]}x{size[1]}); the background will be stretched"
             )
     return errors
 
@@ -220,19 +232,55 @@ def fill_scene_size(document: dict, assets_dir: Path) -> tuple[dict, list[str]]:
 
 
 def image_size(path: Path) -> tuple[int, int] | None:
+    size, _fault = _image_file(path)
+    return size
+
+
+def _image_file(path: Path) -> tuple[tuple[int, int] | None, str | None]:
+    """(size, None), (None, fault), or (None, None) for a file that is not a measured image.
+
+    A short PNG or GIF header is a fault, and so is a parsed size that is not positive.
+    check reports a fault even when the scene already has width and height.
+    WebP and JPEG that never yield a size stay (None, None), same as an unknown file.
+    """
     try:
         data = path.read_bytes()
     except OSError:
-        return None
-    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
-        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        return None, None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 24:
+            return None, "the PNG is truncated"
+        if data[12:16] != b"IHDR":
+            return None, "the PNG has no IHDR chunk"
+        return _positive_size(
+            (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")),
+            "PNG",
+        )
     if data[:6] in (b"GIF87a", b"GIF89a"):
-        return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        if len(data) < 10:
+            return None, "the GIF is truncated"
+        return _positive_size(
+            (int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")),
+            "GIF",
+        )
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return _webp_size(data)
+        size = _webp_size(data)
+        if size is None:
+            return None, None
+        return _positive_size(size, "WebP")
     if data[:2] == b"\xff\xd8":
-        return _jpeg_size(data)
-    return None
+        size = _jpeg_size(data)
+        if size is None:
+            return None, None
+        return _positive_size(size, "JPEG")
+    return None, None
+
+
+def _positive_size(size: tuple[int, int], kind: str) -> tuple[tuple[int, int] | None, str | None]:
+    width, height = size
+    if width > 0 and height > 0:
+        return size, None
+    return None, f"the {kind} is {width} x {height}"
 
 
 def _webp_size(data: bytes) -> tuple[int, int] | None:
@@ -272,7 +320,7 @@ def system_item_name(item: dict) -> str | None:
     flags = item.get("flags")
     delta = flags.get("deltagreen") if isinstance(flags, dict) else None
     if isinstance(delta, dict) and ("SystemName" in delta or "AutoAdded" in delta):
-        return name if isinstance(name, str) and name else "flaga deltagreen"
+        return name if isinstance(name, str) and name else "deltagreen flag"
     return None
 
 
@@ -282,16 +330,16 @@ def _note_id(obj: dict, path: str, missing: list[str], errors: list[str], seen: 
         return
     value = obj.get("_id")
     if not is_valid_id(value):
-        errors.append(f"Zły format _id na {path}: {value!r}")
+        errors.append(f"Invalid _id format at {path}: {value!r}")
         return
     if value in seen:
-        errors.append(f"Powtórzone _id w pliku: {value}")
+        errors.append(f"Duplicate _id in the file: {value}")
     seen.add(value)
 
 
 def iter_prep_refs(value):
     if isinstance(value, str):
-        if value.startswith("prep/"):
+        if value.lower().startswith(("prep/", "prep\\")):
             yield value
         return
     if isinstance(value, dict):
@@ -303,22 +351,128 @@ def iter_prep_refs(value):
             yield from iter_prep_refs(item)
 
 
-def resolve_prep_ref(assets_dir: Path, ref: str) -> Path | None:
+def _iter_non_prep_image_fields(data: dict):
+    candidates = [data.get("img")]
+    proto = data.get("prototypeToken")
+    if isinstance(proto, dict):
+        texture = proto.get("texture")
+        if isinstance(texture, dict):
+            candidates.append(texture.get("src"))
+    for key, attr in (("items", "img"), ("pages", "src")):
+        entries = data.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    candidates.append(entry.get(attr))
+    levels = data.get("levels")
+    if isinstance(levels, list):
+        for level in levels:
+            if isinstance(level, dict):
+                bg = level.get("background")
+                if isinstance(bg, dict):
+                    candidates.append(bg.get("src"))
+    for item in candidates:
+        if isinstance(item, str) and item and not item.lower().startswith(("prep/", "prep\\")):
+            yield item
+
+
+def is_windows_compatible_name(name: str) -> bool:
+    return (
+        # Windows counts UTF-16 code units, not Python Unicode characters.
+        0 < len(name.encode("utf-16-le", errors="surrogatepass")) // 2 <= 255
+        and not name.endswith((".", " "))
+        and not any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)
+        and name.partition(".")[0].rstrip(" ").upper() not in WINDOWS_RESERVED_NAMES
+    )
+
+
+def asset_path_errors(assets_dir: Path) -> list[str]:
+    if not assets_dir.is_dir():
+        return []
+    errors = []
+    seen_paths: dict[str, Path] = {}
+    for path in sorted(assets_dir.rglob("*")):
+        relative = path.relative_to(assets_dir)
+        if not is_windows_compatible_name(path.name):
+            errors.append(
+                f"Asset path {relative.as_posix()!r} is not compatible with Windows "
+                "(reserved name, forbidden character, trailing dot/space, or more than 255 UTF-16 code units). "
+                "Rename the file or folder and update any JSON references."
+            )
+        key = unicodedata.normalize("NFC", relative.as_posix()).casefold()
+        if key in seen_paths:
+            errors.append(
+                f"Asset paths {seen_paths[key].as_posix()!r} and {relative.as_posix()!r} "
+                "collide after Unicode NFC normalization and case folding. Rename one of them."
+            )
+        else:
+            seen_paths[key] = relative
+    return errors
+
+
+def check_prep_ref(assets_dir: Path, ref: str) -> tuple[Path | None, str | None]:
+    if "\\" in ref:
+        return None, f"Image path must not contain a backslash (\\): {ref}"
     if not ref.startswith("prep/"):
-        return None
+        if ref.lower().startswith("prep/"):
+            return None, f"The path prefix must be lowercase 'prep/': {ref}"
+        return None, f"The path must start with prep/: {ref}"
+    if unicodedata.normalize("NFC", ref) != ref:
+        return None, f"Path {ref} is not in Unicode NFC form"
     relative = ref[len("prep/") :]
     if not relative or relative.endswith("/"):
-        return None
-    parts = Path(relative).parts
-    if any(part in {"", ".", ".."} for part in parts):
-        return None
+        return None, f"No file for {ref} (expected at content/assets/{relative})"
+    segments = relative.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        return None, f"Invalid image path: {ref}"
+    for seg in segments:
+        if not is_windows_compatible_name(seg):
+            return None, (
+                f"Name {seg!r} in {ref!r} is not compatible with Windows. "
+                "Rename the file or folder and update the JSON reference."
+            )
+    if not assets_dir.is_dir():
+        return None, f"No file for {ref} (expected at content/assets/{relative})"
+    current = assets_dir
+    actual_nfc_parts: list[str] = []
+    for index, seg in enumerate(segments):
+        try:
+            entries = os.listdir(current)
+        except OSError:
+            return None, f"No file for {ref} (expected at content/assets/{relative})"
+        exact = [entry for entry in entries if unicodedata.normalize("NFC", entry) == seg]
+        if len(exact) > 1:
+            return None, f"Two files on disk match the same NFC name for {ref}"
+        if not exact:
+            folded = seg.casefold()
+            ci_matches = sorted(
+                unicodedata.normalize("NFC", entry)
+                for entry in entries
+                if unicodedata.normalize("NFC", entry).casefold() == folded
+            )
+            if ci_matches:
+                hint = "/".join([*actual_nfc_parts, ci_matches[0], *segments[index + 1 :]])
+                return None, f"Letter case in {ref} does not match the file on disk (found prep/{hint})"
+            return None, f"No file for {ref} (expected at content/assets/{relative})"
+        matched = exact[0]
+        actual_nfc_parts.append(seg)
+        current = current / matched
+        if index == len(segments) - 1:
+            if not current.is_file():
+                return None, f"No file for {ref} (expected at content/assets/{relative})"
+        elif not current.is_dir():
+            return None, f"No file for {ref} (expected at content/assets/{relative})"
     root = assets_dir.resolve()
-    candidate = (root / Path(*parts)).resolve()
     try:
-        candidate.relative_to(root)
+        current.resolve().relative_to(root)
     except ValueError:
-        return None
-    return candidate
+        return None, f"Invalid image path: {ref}"
+    return current, None
+
+
+def resolve_prep_ref(assets_dir: Path, ref: str) -> Path | None:
+    resolved, _error = check_prep_ref(assets_dir, ref)
+    return resolved
 
 
 def assign_missing_ids(document: dict) -> tuple[dict, list[str]]:
@@ -363,30 +517,54 @@ def with_temporary_ids(data: dict) -> dict:
     return updated["data"]
 
 
-def write_json_atomic(path: Path, document: dict) -> None:
+def write_json_atomic(path: Path, document: dict, *, retries: int = 6, retry_delay: float = 0.05) -> None:
+    # On Windows, antivirus, OneDrive, or indexing can lock a file for a moment.
+    # Delays double each time: 0.05 + 0.1 + 0.2 + 0.4 + 0.8 = about 1.5 s in total.
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    os.replace(temporary, path)
+    temporary.write_text(payload, encoding="utf-8", newline="\n")
+    delay = retry_delay
+    for attempt in range(retries):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(delay)
+            delay *= 2
 
 
 def asset_files(assets_dir: Path) -> list[dict]:
     if not assets_dir.is_dir():
         return []
+    errors = asset_path_errors(assets_dir)
+    if errors:
+        raise EnvError("\n".join(errors))
     files = []
     for src in assets_dir.rglob("*"):
         relative_path = src.relative_to(assets_dir)
-        if not src.is_file() or any(part.startswith(".") for part in relative_path.parts):
+        if (
+            not src.is_file()
+            or any(part.startswith(".") for part in relative_path.parts)
+            or src.name.casefold() in IGNORED_ASSET_FILES
+        ):
             continue
-        relative = relative_path.as_posix()
-        parent = relative_path.parent.as_posix()
+        nfc_parts = [unicodedata.normalize("NFC", part) for part in relative_path.parts]
+        relative = "/".join(nfc_parts)
+        parent = "/".join(nfc_parts[:-1])
+        remote_path = f"prep/{relative}"
         stat = src.stat()
         files.append(
             {
-                "target": "prep" if parent == "." else f"prep/{parent}",
-                "name": src.name,
-                "path": f"prep/{relative}",
+                "target": "prep" if not parent else f"prep/{parent}",
+                "name": nfc_parts[-1],
+                "path": remote_path,
                 "size": stat.st_size,
                 "mtime": stat.st_mtime_ns,
                 "file": src,
@@ -420,7 +598,7 @@ def normalize_remote_paths(values: list) -> set[str]:
 
 
 def normalize_remote_path(value: str) -> str:
-    raw = unquote(value.split("?", 1)[0].split("#", 1)[0])
+    raw = unicodedata.normalize("NFC", unquote(value.split("?", 1)[0].split("#", 1)[0])).replace("\\", "/")
     if "://" in raw:
         raw = urlparse(raw).path
     raw = raw.lstrip("/")
@@ -431,20 +609,33 @@ def normalize_remote_path(value: str) -> str:
 
 
 def game_url(base: str, redirect: str | None) -> str:
-    target = redirect or "/game"
-    if target.startswith(("http://", "https://")):
-        return target
-    if not target.startswith("/"):
-        target = "/" + target
-    return base.rstrip("/") + target
+    target = redirect or "game"
+    return urljoin(base.rstrip("/") + "/", target)
+
+
+def validation_errors(document_name: str, data: dict, remote: dict) -> list[str]:
+    errors = list(remote.get("errors") or [])
+    doc_id = data.get("_id")
+    foreign = remote.get("foreignDocumentName")
+    if foreign and foreign != document_name:
+        message = f"{doc_id} already exists as {foreign}, but the file says {document_name}"
+        if message not in errors:
+            errors.append(message)
+    existing_type = remote.get("existingType")
+    file_type = data.get("type")
+    if remote.get("exists") and file_type and existing_type and existing_type != file_type:
+        message = f"{doc_id} already exists as {existing_type}, but the file says {file_type}"
+        if message not in errors:
+            errors.append(message)
+    return errors
 
 
 def load_upload_index(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -518,11 +709,11 @@ def guard_from_users(users: list[dict], allow_gm: bool) -> list[str]:
     gamemasters = [user["name"] for user in users if user.get("isGM")]
     if players:
         names = ", ".join(players)
-        raise EnvError(f"Gracze są zalogowani: {names}. W trakcie sesji prep nie działa.")
+        raise EnvError(f"Players are logged in: {names}. prep does not run during a game session.")
     if gamemasters and not allow_gm:
         names = ", ".join(gamemasters)
         raise EnvError(
-            f"Zalogowany jest też GM: {names}. Drugi GM może równocześnie edytować świat."
+            f"Another GM is logged in: {names}. A second GM may be editing the world at the same time."
         )
     if gamemasters:
         return [f"otherGmActive: {', '.join(gamemasters)}"]
@@ -535,7 +726,6 @@ def build_chat_body(model: str, messages: list[dict]) -> dict:
         "messages": messages,
         "temperature": 0.4,
         "max_tokens": 4000,
-        "chat_template_kwargs": {"enable_thinking": False},
         "response_format": {"type": "json_object"},
     }
 
@@ -550,15 +740,15 @@ def extract_json_object(text: str) -> dict:
         raw = "\n".join(lines).strip()
     value = json.loads(raw)
     if not isinstance(value, dict):
-        raise ValueError("Odpowiedź modelu nie jest obiektem JSON")
+        raise ValueError("The model response is not a JSON object")
     return value
 
 
 def rules_from_agents(path: Path) -> str:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     marker = "## Rules"
     if marker not in text:
-        raise ValueError("AGENTS.md nie ma sekcji Rules")
+        raise ValueError("AGENTS.md has no Rules section")
     return text.split(marker, 1)[1].strip()
 
 

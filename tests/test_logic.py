@@ -1,10 +1,13 @@
 import copy
 import hashlib
 import json
+import os
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -67,7 +70,7 @@ class LocalCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("Powtórzone" in err for err in result["errors"]))
+        self.assertTrue(any("Duplicate" in err for err in result["errors"]))
 
     def test_unarmed_attack_is_an_error(self):
         doc = npc()
@@ -92,7 +95,7 @@ class LocalCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("systemow" in err.lower() for err in result["errors"]))
+        self.assertTrue(any("system item" in err.lower() for err in result["errors"]))
 
     def test_missing_asset_is_an_error(self):
         doc = npc()
@@ -169,6 +172,132 @@ class LocalCheckTests(unittest.TestCase):
         self.assertTrue(result["ok"], result["errors"])
         self.assertEqual(result["missingIds"], [])
 
+    def test_utf8_bom_json_with_polish_name_passes_local_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent-lukasz.json"
+            doc = {"documentName": "Actor", "data": {"name": "Agent Łukasz", "type": "agent"}}
+            raw = b"\xef\xbb\xbf" + json.dumps(doc, ensure_ascii=False).encode("utf-8")
+            path.write_bytes(raw)
+            result = logic.local_check(path, assets_dir=Path(tmp) / "assets")
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["document"]["data"]["name"], "Agent Łukasz")
+
+    def test_backslash_in_image_paths_is_rejected_but_allowed_in_html_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            (assets / "handouty").mkdir(parents=True)
+            (assets / "handouty" / "list.png").write_bytes(b"png")
+            for bad_img in ("prep\\handouty\\list.png", "prep/handouty\\list.png", "assets\\list.png"):
+                doc = npc()
+                doc["data"]["img"] = bad_img
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], bad_img)
+                self.assertTrue(any("backslash" in err.lower() for err in result["errors"]), result["errors"])
+
+            clean = npc()
+            clean["data"]["img"] = "prep/handouty/list.png"
+            clean["data"]["system"] = {"notes": "<p>Ścieżka w raporcie: C:\\Users\\Łukasz\\raport.txt</p>"}
+            ok_result = logic.local_check_document(clean, assets_dir=assets, file_label="npc.json")
+            self.assertTrue(ok_result["ok"], ok_result["errors"])
+
+    def test_case_mismatch_in_filename_or_subdirectory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            (assets / "handouty").mkdir(parents=True)
+            (assets / "handouty" / "mapa.jpg").write_bytes(b"jpg")
+            (assets / "łukasz.png").write_bytes(b"png")
+            cases = [
+                ("prep/handouty/Mapa.JPG", "prep/handouty/mapa.jpg"),
+                ("prep/Handouty/mapa.jpg", "prep/handouty/mapa.jpg"),
+                ("prep/Łukasz.png", "prep/łukasz.png"),
+                ("Prep/łukasz.png", "prep/"),
+            ]
+            for given, expected_hint in cases:
+                doc = npc()
+                doc["data"]["img"] = given
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], given)
+                self.assertTrue(any(expected_hint in err for err in result["errors"]), (given, result["errors"]))
+
+    def test_nfd_on_disk_matches_nfc_in_json_while_nfd_in_json_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            nfd_dir = assets / unicodedata.normalize("NFD", "załączniki")
+            nfd_dir.mkdir(parents=True)
+            nfd_file = nfd_dir / unicodedata.normalize("NFD", "ściana-łukasza.png")
+            nfd_file.write_bytes(b"obraz")
+
+            nfc_ref = unicodedata.normalize("NFC", "prep/załączniki/ściana-łukasza.png")
+            doc = npc()
+            doc["data"]["img"] = nfc_ref
+            ok_result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+            self.assertTrue(ok_result["ok"], ok_result["errors"])
+
+            listed = logic.asset_files(assets)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["target"], unicodedata.normalize("NFC", "prep/załączniki"))
+            self.assertEqual(listed[0]["name"], unicodedata.normalize("NFC", "ściana-łukasza.png"))
+            self.assertEqual(listed[0]["path"], nfc_ref)
+            self.assertEqual(listed[0]["file"].read_bytes(), b"obraz")
+
+            doc_nfd = npc()
+            doc_nfd["data"]["img"] = unicodedata.normalize("NFD", "prep/załączniki/ściana-łukasza.png")
+            bad_result = logic.local_check_document(doc_nfd, assets_dir=assets, file_label="npc.json")
+            self.assertFalse(bad_result["ok"])
+            self.assertTrue(any("NFC" in err for err in bad_result["errors"]), bad_result["errors"])
+
+    def test_drive_colon_and_double_slash_in_prep_ref_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            (assets / "foo.png").write_bytes(b"png")
+            for bad in ("prep/C:foo.png", "prep//foo.png", "prep/a//foo.png"):
+                doc = npc()
+                doc["data"]["img"] = bad
+                result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                self.assertFalse(result["ok"], bad)
+
+    def test_windows_incompatible_asset_names_are_rejected_before_disk_lookup(self):
+        names = [
+            "CON.png", "aux.jpg", "NUL", "PRN.tar.png", "COM1.png", "lpt9.jpg",
+            "CONIN$", "conout$", "conin$.png", "CONOUT$.jpg",
+            "COM¹.png", "LPT².jpg", "CON .png", "map.png.", "map.png ",
+            *[f"map{char}.png" for char in '<>:"|?*\x00\x1f'],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in names:
+                for ref in (f"prep/{name}", f"prep/{name}/map.png"):
+                    with self.subTest(ref=ref):
+                        doc = npc()
+                        doc["data"]["img"] = ref
+                        result = logic.local_check_document(doc, assets_dir=Path(tmp), file_label="npc.json")
+                        self.assertFalse(result["ok"])
+                        self.assertTrue(any("not compatible with Windows" in err for err in result["errors"]), result["errors"])
+
+    def test_portable_asset_names_allow_polish_letters_spaces_and_device_prefixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            folder = assets / "Załączniki Łukasza"
+            folder.mkdir()
+            for name in ("Żółta mapa.png", "CONifer.png", "COM10.png", "LPT0.jpg"):
+                with self.subTest(name=name):
+                    (folder / name).write_bytes(b"image")
+                    doc = npc()
+                    doc["data"]["img"] = f"prep/{folder.name}/{name}"
+                    result = logic.local_check_document(doc, assets_dir=assets, file_label="npc.json")
+                    self.assertTrue(result["ok"], result["errors"])
+
+    def test_asset_name_length_limit_uses_utf16_code_units(self):
+        for name in ("a" * 255, "ż" * 255, "😀" * 127 + "a"):
+            with self.subTest(name=name):
+                self.assertTrue(logic.is_windows_compatible_name(name))
+        for name in ("a" * 256, "ż" * 256, "😀" * 128):
+            with self.subTest(name=name):
+                self.assertFalse(logic.is_windows_compatible_name(name))
+                with tempfile.TemporaryDirectory() as tmp:
+                    _path, error = logic.check_prep_ref(Path(tmp), f"prep/{name}")
+                    self.assertIn("not compatible with Windows", error)
+
 
 def png_bytes(width: int, height: int) -> bytes:
     ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
@@ -227,6 +356,46 @@ class SceneTests(unittest.TestCase):
                 path.write_bytes(payload)
                 self.assertEqual(logic.image_size(path), expected[name], name)
 
+    def test_image_size_rejects_truncated_and_non_positive(self):
+        png = png_bytes(1, 1)
+        cases = {
+            "short.png": png[:23],
+            "zero.png": png_bytes(0, 1),
+            "flat.png": png_bytes(4, 0),
+            "no-ihdr.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+            "short.gif": b"GIF89a",
+            "zero.gif": b"GIF87a" + (0).to_bytes(2, "little") + (5).to_bytes(2, "little"),
+            "zero.jpg": jpeg_bytes(0, 48),
+            "zero.webp": webp_bytes(
+                b"VP8 ",
+                b"\x00" * 3 + b"\x9d\x01\x2a" + (0).to_bytes(2, "little") + (10).to_bytes(2, "little"),
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            boundary = Path(tmp) / "edge.png"
+            boundary.write_bytes(png[:24])
+            self.assertEqual(logic.image_size(boundary), (1, 1))
+            for name, payload in cases.items():
+                path = Path(tmp) / name
+                path.write_bytes(payload)
+                self.assertIsNone(logic.image_size(path), name)
+
+    def test_broken_image_is_an_error_even_with_explicit_size(self):
+        truncated = png_bytes(8, 8)[:23]
+        for image, needle in (
+            (truncated, "truncated"),
+            (png_bytes(0, 0), "0 x 0"),
+            (b"GIF89a", "truncated"),
+            (jpeg_bytes(12, 0), "12 x 0"),
+        ):
+            without_size = self.check(scene(), image=image)
+            self.assertFalse(without_size["ok"], image)
+            self.assertTrue(any(needle in err for err in without_size["errors"]), without_size["errors"])
+            with_size = self.check(scene(width=100, height=100), image=image)
+            self.assertFalse(with_size["ok"], image)
+            self.assertTrue(any(needle in err for err in with_size["errors"]), with_size["errors"])
+            self.assertFalse(any("Write data.width" in err for err in with_size["errors"]))
+
     def test_valid_scene_is_ok(self):
         result = self.check(scene())
         self.assertTrue(result["ok"], result["errors"])
@@ -238,12 +407,12 @@ class SceneTests(unittest.TestCase):
     def test_size_with_other_ratio_is_an_error(self):
         result = self.check(scene(width=4000, height=3000 + 200))
         self.assertFalse(result["ok"])
-        self.assertTrue(any("proporcje" in err for err in result["errors"]))
+        self.assertTrue(any("aspect ratio" in err for err in result["errors"]))
 
     def test_only_one_dimension_is_an_error(self):
         result = self.check(scene(width=2048))
         self.assertFalse(result["ok"])
-        self.assertTrue(any("razem" in err for err in result["errors"]))
+        self.assertTrue(any("both" in err for err in result["errors"]))
 
     def test_manual_parts_are_rejected_even_when_empty(self):
         for key in logic.SCENE_MANUAL_KEYS:
@@ -281,7 +450,7 @@ class SceneTests(unittest.TestCase):
     def test_unreadable_image_needs_explicit_size(self):
         result = self.check(scene(), image=b"nie obraz")
         self.assertFalse(result["ok"])
-        self.assertTrue(any("wymiarów" in err for err in result["errors"]))
+        self.assertTrue(any("size" in err for err in result["errors"]))
         result = self.check(scene(width=100, height=100), image=b"nie obraz")
         self.assertTrue(result["ok"], result["errors"])
 
@@ -297,6 +466,9 @@ class SceneTests(unittest.TestCase):
             given = scene(width=3424, height=3520)
             self.assertEqual(logic.fill_scene_size(given, Path(tmp)), (given, []))
             self.assertEqual(logic.fill_scene_size(npc(), Path(tmp)), (npc(), []))
+            (Path(tmp) / "scena.png").write_bytes(png_bytes(0, 0))
+            broken = scene()
+            self.assertEqual(logic.fill_scene_size(broken, Path(tmp)), (broken, []))
 
     def test_first_level_gets_the_default_level_id(self):
         doc = scene()
@@ -332,6 +504,8 @@ class IdAssignmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "a.json"
             logic.write_json_atomic(path, {"name": "Żółć", "n": 1})
+            raw = path.read_bytes()
+            self.assertNotIn(b"\r\n", raw)
             text = path.read_text(encoding="utf-8")
             self.assertIn("Żółć", text)
             self.assertNotIn("\\u", text)
@@ -339,8 +513,128 @@ class IdAssignmentTests(unittest.TestCase):
             self.assertTrue(text.endswith("\n"))
             self.assertEqual(text, '{\n  "name": "Żółć",\n  "n": 1\n}\n')
 
+    def test_atomic_write_retries_transient_permission_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lukasz.json"
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def flaky_replace(src, dst):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("zablokowane przez indeksowanie")
+                return real_replace(src, dst)
+
+            with mock.patch("logic.os.replace", side_effect=flaky_replace):
+                logic.write_json_atomic(path, {"name": "Agent Łukasz"}, retries=4, retry_delay=0)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"name": "Agent Łukasz"})
+
+    def test_atomic_write_backs_off_and_cleans_temp_file_when_lock_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lukasz.json"
+            sleeps: list[float] = []
+            with (
+                mock.patch("logic.os.replace", side_effect=PermissionError("zablokowane")),
+                mock.patch("logic.time.sleep", side_effect=sleeps.append),
+            ):
+                with self.assertRaises(PermissionError):
+                    logic.write_json_atomic(path, {"name": "Agent Łukasz"})
+            self.assertEqual(sleeps, [0.05, 0.1, 0.2, 0.4, 0.8])
+            self.assertAlmostEqual(sum(sleeps), 1.55)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class AssetPathTests(unittest.TestCase):
+    def test_missing_assets_are_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(logic.asset_path_errors(Path(tmp) / "missing"), [])
+
+    def test_nested_polish_names_hidden_files_and_windows_metadata_are_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            nested = assets / "Załączniki Łukasza" / ".hidden"
+            nested.mkdir(parents=True)
+            for name in ("Żółta mapa.png", "Thumbs.db", "desktop.ini", ".DS_Store"):
+                (nested / name).write_bytes(b"data")
+            self.assertEqual(logic.asset_path_errors(assets), [])
+
+    def test_invalid_unreferenced_files_and_empty_directories_block_upload(self):
+        for relative, directory in (("CON.png", False), (".hidden/Icon\r", False), ("map?", True)):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp)
+                path = assets / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if directory:
+                        path.mkdir()
+                    else:
+                        path.write_bytes(b"data")
+                except OSError as exc:
+                    self.skipTest(f"Filesystem cannot create fixture: {exc}")
+                if path.name not in os.listdir(path.parent):
+                    self.skipTest("Filesystem did not preserve the fixture name")
+                errors = logic.asset_path_errors(assets)
+                self.assertTrue(any("not compatible with Windows" in error for error in errors), errors)
+                self.assertTrue(any(repr(relative) in error for error in errors), errors)
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
+                self.assertTrue(path.exists())
+
+    def test_real_case_and_unicode_collisions_when_filesystem_supports_them(self):
+        cases = (("map.png", "Map.png", False), ("Map", "map", True), ("é.png", "e\u0301.png", False))
+        for first, second, directory in cases:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp)
+                try:
+                    if directory:
+                        (assets / first).mkdir()
+                        (assets / second).mkdir(exist_ok=True)
+                        (assets / first / "a.png").write_bytes(b"a")
+                        (assets / second / "b.png").write_bytes(b"b")
+                    else:
+                        (assets / first).write_bytes(b"a")
+                        (assets / second).write_bytes(b"b")
+                except OSError as exc:
+                    self.skipTest(f"Filesystem cannot create fixture: {exc}")
+                if not {first, second} <= set(os.listdir(assets)):
+                    self.skipTest("Filesystem merged or normalized the fixture names")
+                errors = logic.asset_path_errors(assets)
+                self.assertTrue(any("collide" in error for error in errors), errors)
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
+
+    def test_collision_rules_on_a_simulated_case_sensitive_tree(self):
+        # Exercise the rules even on filesystems that cannot retain these pairs.
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            paths = [assets / name for name in ("Map", "Map/a.png", "map", "map/b.png", "é.png", "e\u0301.png")]
+            with mock.patch.object(Path, "rglob", return_value=paths):
+                errors = logic.asset_path_errors(assets)
+                self.assertEqual(len(errors), 2, errors)
+                self.assertTrue(all("collide" in error for error in errors))
+                self.assertTrue(any("'Map'" in error and "'map'" in error for error in errors))
+                with self.assertRaises(logic.EnvError):
+                    logic.asset_files(assets)
+
 
 class AssetUploadTests(unittest.TestCase):
+    def test_skips_windows_metadata_files_in_all_directories_case_insensitively(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            nested = assets / "handouts"
+            nested.mkdir()
+            for directory in (assets, nested):
+                for name in ("Thumbs.db", "DESKTOP.INI", "thumbs.db.png"):
+                    (directory / name).write_bytes(b"data")
+            files = logic.asset_files(assets)
+            self.assertEqual(
+                [item["path"] for item in files],
+                ["prep/handouts/thumbs.db.png", "prep/thumbs.db.png"],
+            )
+            self.assertTrue((assets / "Thumbs.db").is_file())
+            self.assertTrue((nested / "DESKTOP.INI").is_file())
+
     def test_lists_files_and_skips_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
             assets = Path(tmp) / "assets"
@@ -387,9 +681,20 @@ class AssetUploadTests(unittest.TestCase):
                     "/prep/b.png",
                     "https://assets.forge-vtt.com/99/prep/c.png",
                     "prep/d.png",
+                    "prep\\handouty\\list.png",
+                    "https://host/worlds/w/prep%5Cportrety%5C%C5%82ukasz.png",
+                    "https://host/prep/s%CC%81ciana.png",
                 ]
             ),
-            {"prep/a.png", "prep/b.png", "prep/c.png", "prep/d.png"},
+            {
+                "prep/a.png",
+                "prep/b.png",
+                "prep/c.png",
+                "prep/d.png",
+                "prep/handouty/list.png",
+                "prep/portrety/łukasz.png",
+                "prep/ściana.png",
+            },
         )
 
     def test_game_url_accepts_a_path_or_an_absolute_redirect(self):
@@ -400,6 +705,51 @@ class AssetUploadTests(unittest.TestCase):
             logic.game_url("https://h.example", "https://cdn.example/game"),
             "https://cdn.example/game",
         )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "/foundry/game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry/", "/foundry/game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "/game"),
+            "https://example.com/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", "game"),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry", None),
+            "https://example.com/foundry/game",
+        )
+        self.assertEqual(
+            logic.game_url("https://example.com/foundry/", "sub/game"),
+            "https://example.com/foundry/sub/game",
+        )
+
+    def test_validation_errors_checks_type_mismatch_and_foreign_collection(self):
+        data = {"_id": "A" * 16, "name": "Anna", "type": "npc"}
+        self.assertEqual(
+            logic.validation_errors("Actor", data, {"errors": [], "exists": True, "existingType": "npc"}),
+            [],
+        )
+        mismatch = logic.validation_errors("Actor", data, {"errors": [], "exists": True, "existingType": "agent"})
+        self.assertEqual(mismatch, [f"{'A' * 16} already exists as agent, but the file says npc"])
+        deduped = logic.validation_errors(
+            "Actor",
+            data,
+            {"errors": [f"{'A' * 16} already exists as agent, but the file says npc"], "exists": True, "existingType": "agent"},
+        )
+        self.assertEqual(len(deduped), 1)
+        foreign = logic.validation_errors(
+            "Actor",
+            data,
+            {"errors": [], "exists": False, "existingType": None, "foreignDocumentName": "Item"},
+        )
+        self.assertEqual(foreign, [f"{'A' * 16} already exists as Item, but the file says Actor"])
 
 
 class CompareTests(unittest.TestCase):
@@ -466,14 +816,14 @@ class GuardTests(unittest.TestCase):
     def test_players_always_block(self):
         with self.assertRaises(logic.EnvError) as caught:
             logic.guard_from_users([{"name": "Ewa", "isGM": False}], allow_gm=True)
-        self.assertIn("Gracze są zalogowani: Ewa", str(caught.exception))
-        self.assertIn("W trakcie sesji prep nie działa.", str(caught.exception))
+        self.assertIn("Players are logged in: Ewa", str(caught.exception))
+        self.assertIn("prep does not run during a game session.", str(caught.exception))
 
     def test_other_gm_blocks_without_flag(self):
         with self.assertRaises(logic.EnvError) as caught:
             logic.guard_from_users([{"name": "Mistrz", "isGM": True}], allow_gm=False)
-        self.assertIn("Zalogowany jest też GM: Mistrz", str(caught.exception))
-        self.assertIn("Drugi GM może równocześnie edytować świat.", str(caught.exception))
+        self.assertIn("Another GM is logged in: Mistrz", str(caught.exception))
+        self.assertIn("A second GM may be editing the world at the same time.", str(caught.exception))
 
     def test_allow_gm_returns_warning(self):
         warnings = logic.guard_from_users(
@@ -511,6 +861,9 @@ class JsAndGenerateTests(unittest.TestCase):
         }
         self.assertTrue(expected <= set(sections))
         self.assertIn('action: "join"', sections["LOGIN"])
+        self.assertIn('getRoute("game")', sections["LOGIN"])
+        self.assertIn("foreignDocumentName", sections["VALIDATE"])
+        self.assertIn("existingType !== base.type", sections["VALIDATE"])
         self.assertIn("keepId: true", sections["UPSERT"])
         self.assertIn("debug-fail-after", sections["UPSERT"])
         self.assertNotIn("@name AGENT_STATE", sections["UPSERT"])
@@ -526,13 +879,19 @@ class JsAndGenerateTests(unittest.TestCase):
         self.assertEqual(doc, original)
         self.assertTrue(logic.is_valid_id(filled["_id"]))
 
-    def test_chat_body_disables_thinking(self):
+    def test_chat_body_uses_standard_openai_fields(self):
         body = logic.build_chat_body("gemma4", [{"role": "user", "content": "x"}])
-        self.assertEqual(body["temperature"], 0.4)
-        self.assertEqual(body["max_tokens"], 4000)
-        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertEqual(body["response_format"], {"type": "json_object"})
-        self.assertEqual(body["model"], "gemma4")
+        self.assertEqual(
+            body,
+            {
+                "model": "gemma4",
+                "messages": [{"role": "user", "content": "x"}],
+                "temperature": 0.4,
+                "max_tokens": 4000,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        self.assertNotIn("chat_template_kwargs", body)
 
     def test_extract_json_from_fence(self):
         parsed = logic.extract_json_object('```json\n{"documentName": "Actor"}\n```')
