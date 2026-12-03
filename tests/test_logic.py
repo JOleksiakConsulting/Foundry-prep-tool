@@ -356,6 +356,46 @@ class SceneTests(unittest.TestCase):
                 path.write_bytes(payload)
                 self.assertEqual(logic.image_size(path), expected[name], name)
 
+    def test_image_size_rejects_truncated_and_non_positive(self):
+        png = png_bytes(1, 1)
+        cases = {
+            "short.png": png[:23],
+            "zero.png": png_bytes(0, 1),
+            "flat.png": png_bytes(4, 0),
+            "no-ihdr.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+            "short.gif": b"GIF89a",
+            "zero.gif": b"GIF87a" + (0).to_bytes(2, "little") + (5).to_bytes(2, "little"),
+            "zero.jpg": jpeg_bytes(0, 48),
+            "zero.webp": webp_bytes(
+                b"VP8 ",
+                b"\x00" * 3 + b"\x9d\x01\x2a" + (0).to_bytes(2, "little") + (10).to_bytes(2, "little"),
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            boundary = Path(tmp) / "edge.png"
+            boundary.write_bytes(png[:24])
+            self.assertEqual(logic.image_size(boundary), (1, 1))
+            for name, payload in cases.items():
+                path = Path(tmp) / name
+                path.write_bytes(payload)
+                self.assertIsNone(logic.image_size(path), name)
+
+    def test_broken_image_is_an_error_even_with_explicit_size(self):
+        truncated = png_bytes(8, 8)[:23]
+        for image, needle in (
+            (truncated, "truncated"),
+            (png_bytes(0, 0), "0 x 0"),
+            (b"GIF89a", "truncated"),
+            (jpeg_bytes(12, 0), "12 x 0"),
+        ):
+            without_size = self.check(scene(), image=image)
+            self.assertFalse(without_size["ok"], image)
+            self.assertTrue(any(needle in err for err in without_size["errors"]), without_size["errors"])
+            with_size = self.check(scene(width=100, height=100), image=image)
+            self.assertFalse(with_size["ok"], image)
+            self.assertTrue(any(needle in err for err in with_size["errors"]), with_size["errors"])
+            self.assertFalse(any("Write data.width" in err for err in with_size["errors"]))
+
     def test_valid_scene_is_ok(self):
         result = self.check(scene())
         self.assertTrue(result["ok"], result["errors"])
@@ -426,6 +466,9 @@ class SceneTests(unittest.TestCase):
             given = scene(width=3424, height=3520)
             self.assertEqual(logic.fill_scene_size(given, Path(tmp)), (given, []))
             self.assertEqual(logic.fill_scene_size(npc(), Path(tmp)), (npc(), []))
+            (Path(tmp) / "scena.png").write_bytes(png_bytes(0, 0))
+            broken = scene()
+            self.assertEqual(logic.fill_scene_size(broken, Path(tmp)), (broken, []))
 
     def test_first_level_gets_the_default_level_id(self):
         doc = scene()

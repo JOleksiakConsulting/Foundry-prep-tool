@@ -183,7 +183,10 @@ def scene_errors(data: dict, assets_dir: Path) -> list[str]:
     path = resolve_prep_ref(assets_dir, src)
     if path is None or not path.is_file():
         return errors
-    size = image_size(path)
+    size, fault = _image_file(path)
+    if fault is not None:
+        errors.append(f"Cannot read the size of {src}: {fault}")
+        return errors
     if size is None:
         if not given:
             errors.append(f"Cannot read the size of {src}. Write data.width and data.height")
@@ -229,19 +232,55 @@ def fill_scene_size(document: dict, assets_dir: Path) -> tuple[dict, list[str]]:
 
 
 def image_size(path: Path) -> tuple[int, int] | None:
+    size, _fault = _image_file(path)
+    return size
+
+
+def _image_file(path: Path) -> tuple[tuple[int, int] | None, str | None]:
+    """(size, None), (None, fault), or (None, None) for a file that is not a measured image.
+
+    A short PNG or GIF header is a fault, and so is a parsed size that is not positive.
+    check reports a fault even when the scene already has width and height.
+    WebP and JPEG that never yield a size stay (None, None), same as an unknown file.
+    """
     try:
         data = path.read_bytes()
     except OSError:
-        return None
-    if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
-        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        return None, None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 24:
+            return None, "the PNG is truncated"
+        if data[12:16] != b"IHDR":
+            return None, "the PNG has no IHDR chunk"
+        return _positive_size(
+            (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")),
+            "PNG",
+        )
     if data[:6] in (b"GIF87a", b"GIF89a"):
-        return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        if len(data) < 10:
+            return None, "the GIF is truncated"
+        return _positive_size(
+            (int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")),
+            "GIF",
+        )
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return _webp_size(data)
+        size = _webp_size(data)
+        if size is None:
+            return None, None
+        return _positive_size(size, "WebP")
     if data[:2] == b"\xff\xd8":
-        return _jpeg_size(data)
-    return None
+        size = _jpeg_size(data)
+        if size is None:
+            return None, None
+        return _positive_size(size, "JPEG")
+    return None, None
+
+
+def _positive_size(size: tuple[int, int], kind: str) -> tuple[tuple[int, int] | None, str | None]:
+    width, height = size
+    if width > 0 and height > 0:
+        return size, None
+    return None, f"the {kind} is {width} x {height}"
 
 
 def _webp_size(data: bytes) -> tuple[int, int] | None:
