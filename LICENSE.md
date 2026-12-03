@@ -22,4 +22,4 @@ SOFTWARE.
 
 ## Other products
 
-This license covers this tool only. Foundry Virtual Tabletop is published by Foundry Gaming, LLC under its own license. The Forge is a separate service under its own terms. This project is not affiliated with either of them, and nothing in this file grants any right to Foundry VTT or to The Forge.
+This license covers this tool only. Foundry Virtual Tabletop is published by Foundry Gaming, LLC under its own license. The Forge is a separate service under its own terms. Delta Green is a trademark of the Delta Green Partnership and is published by Arc Dream Publishing. The Delta Green system for Foundry VTT is a separate project under its own terms. This project is not affiliated with or endorsed by any of them, contains no Delta Green game content or assets, and nothing in this file grants any right to Foundry VTT, The Forge, Delta Green, or the Delta Green Foundry VTT system.
