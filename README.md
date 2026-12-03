@@ -219,5 +219,5 @@ uv run prep generate Actor npc --name "Night Guard" --brief "night guard" --out 
 To run the tests with no live world:
 
 ```bash
-uv run -m unittest discover -s tests
+uv run -m unittest discover -s tests -b
 ```
