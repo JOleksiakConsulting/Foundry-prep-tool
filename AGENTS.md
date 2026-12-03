@@ -1,6 +1,6 @@
 # Foundry world prep
 
-You work in this tool's directory. You get a list of things to prepare (NPCs, items, handouts). Make them one at a time, in the order of the list.
+You work in this tool's directory. You get a list of things to prepare (NPCs, items, handouts, scenes). Make them one at a time, in the order of the list.
 
 ## At the start of every work session
 
@@ -13,7 +13,7 @@ You work in this tool's directory. You get a list of things to prepare (NPCs, it
 2. If you do not know the fields of a type: `uv run prep schema Actor npc` (or `Item weapon`, `JournalEntryPage text`, `Scene base`). Use only the keys listed there. Skill names are the keys of `system.skills`, e.g. `alertness`, `firearms`, `heavy_machiner`.
 3. Write the file: actors in `content/actors/`, world items in `content/items/`, handouts in `content/journal/`, scenes in `content/scenes/`. File name: short, lowercase, hyphens, e.g. `night-guard.json`. Format as in `examples/`.
 4. `uv run prep check <file>`. Fix the errors until it is `ok`. `check` does not change the file. Missing `_id` values (`missingIds`) are fine, `apply` adds them.
-5. `uv run prep apply <file>`. Look at `status`:
+5. `uv run prep apply <file>`. If the command exits with code `2`, do not edit the file: stop and report the message (for logged-in players or another GM, follow the rules below). Otherwise look at `status`:
    - `ok`: continue.
    - `partial`: run `apply` on the same file again. If it is `partial` again, stop and report.
    - `incomplete`: read `reason` and `mismatches`. Fix a typo in a field name in the file and run `apply` again. `missingSystemItem` or `duplicateSystemItem`: stop and report, do not fix it by hand.
@@ -30,7 +30,7 @@ You work in this tool's directory. You get a list of things to prepare (NPCs, it
 - `apply` sends image files through the Foundry upload. Do not edit the world data directory by hand, and never edit `.ldb`, `.log`, or `MANIFEST` files.
 - If `apply` reports logged-in players, stop. You do not work during a game session. If it reports another logged-in GM, ask whether you may use `--allow-gm`.
 - Do not put items that the system adds into `items`: "Unarmed Attack" on an agent, "Vehicle Frame" on a vehicle. They appear on their own.
-- Do not set `img` on world items, the system picks the icon. Put portrait and handout images in `content/assets/`, and use the path `prep/...` in the data.
+- Do not set `img` on world items, the system picks the icon. Put portrait, handout, and scene images in `content/assets/`, and reference them as `prep/...` using forward slashes (`/`) and the exact file and folder letter case on disk.
 - The fields `notes`, `description`, `handlerNotes` and the text of journal pages are HTML (`<p>…</p>`).
 - Delta Green statistics: values 3–18. Skills: 0–99. The system computes derived values (`health.max`, `wp.max`, `sanity.max`), do not write them.
 - A handout is a `JournalEntry` with `text` or `image` pages. Do not use Monk's Enhanced Journal page types until they are added to this file.
